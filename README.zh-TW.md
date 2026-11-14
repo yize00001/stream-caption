@@ -200,10 +200,19 @@ uv run python scripts/replay_captions.py logs/<name>.diagnostics.jsonl --output 
 
 ## 辨識與翻譯品質
 
+定稿若因前一請求仍在執行而未送出，可在背景補譯一次。最多保留一筆，等待與補譯合計上限為設定逾時的兩倍（預設 8 秒）。成功後填回原本的字幕。暫停或停止時會捨棄待補的結果。
+
+翻譯請求改由有上限的背景工作執行；`[translation] timeout_seconds` 預設 `4.0` 秒，限制等待 DeepL 與備援的總時間。逾時或前一請求仍執行時，字幕保留原文並標示翻譯暫時不可用；晚到結果不更新字幕／上下文，失敗結果不快取，跨流程重啟最多也只保留一個未完成請求。SDK 停用自動重試，服務連線／讀取逾時設為3秒；這不是嚴格的網路總期限。每次未快取更新仍可能等待至呼叫上限，尚非完全獨立的翻譯流水線。`[WARN] Audio gap` 表示擷取樣本被跳過；字幕久未更新也會以 `[LISTEN] No new caption` 回報處理狀態。
+
+啟動時先載入模型，並用合成靜音暖機辨識器，再開啟音訊擷取。`Model loaded` 後會顯示 `Recognizer ready`；出現 `Listening` 才開始擷取。預設 4 秒視窗、兩次觀察下，第一筆字幕通常仍需約 4–6 秒音訊，加上辨識與翻譯時間；語音被過濾時會更久。第一筆字幕前的 `[LISTEN]` 會定期顯示音量及辨識結果，包含低音量與沒有接受語音的視窗，避免等待時沒有狀態。暖機是把首次推論成本移到播放擷取前，不會消除模型載入時間，也不保證固定延遲。
+
 - `zh-TW` 直接要求 DeepL 使用繁體中文目標 `ZH-HANT`，仍保留既有 OpenCC 台灣用字後處理。
 - 關閉句子累積模式時，去重只抑制相同文字且來自重疊音訊的片段；不同措辭或切句的重疊結果可能仍重複。預設模式改以同一字幕 ID 修訂待定內容。
 - Whisper 預設不帶入前一句提示（`[stt] use_previous_text = false`）。辨識品質過濾採低 log probability 搭配高無語音機率或高重複度的聯合判斷，不封鎖「你好」「晚安」等正常句子。
 - 過濾規則可由 `[stt] quality_filter`、`min_avg_logprob`、`max_no_speech_prob`、`max_compression_ratio` 調整；分數不代表準確率，仍需以真實音訊比較漏句與憑空字幕。
+- 品質過濾另按每個片段的原始音訊檢查 `[audio] silence_threshold`，前後各保留 150 ms 容許對齊漂移，避免前一句的音量讓停頓處憑空文字通過整窗檢查。很小聲的真實說話也可能被擋，音量本身無法區分音樂與人聲。品質過濾開啟時，`[stt] hallucination_silence_seconds = 1.0` 啟用 faster-whisper 的逐字時間異常／靜音抑制，設 `0` 可關閉該機制；兩種檢查皆不保證消除誤辨識。主控台 `[STT-Q]` 顯示每段分數與判斷，選用 JSONL 增加 `segment_amplitudes`。`speech_ratio` 是 VAD 保留音訊的時長比例，不是辨識信心。
+- 無語音機率偏高，且整窗 VAD 保留比例低於 `[stt] min_speech_ratio`（預設 `0.3`）時也會拒絕該片段；兩個條件必須同時成立，單純短句或單純高無語音機率不會觸發這條規則。設 `min_speech_ratio = 0` 可停用。此規則針對有背景聲的停頓幻覺，但仍可能漏掉真實短句／小聲說話，需對照原聲驗證。
+- 修訂字幕模式中，低 VAD 比例但通過過濾的候選，仍需累積至少 `max(2, caption_stability_passes)` 次待定發言觀察，才能顯示暫定或定稿；靜音、語言／視窗切換或緩衝上限不再直接送出未確認的低比例候選，而會捨棄。這是對交疊音訊重辨識，不是獨立證據，也不要求每次文字完全相同；真實短句若只辨識到一次仍可能漏掉。關閉品質過濾或設 `min_speech_ratio = 0` 可停用此額外要求，傳統立即字幕模式不套用。主控台以 `[FILTER] unconfirmed_sparse_audio` 回報捨棄；分數改顯示四位小數，避免門檻附近的四捨五入掩蓋差異。
 - 翻譯保留最多 3 句、合計 1000 字元、15 秒內的同語言上下文；語言切換、暫停恢復或音訊缺口會重設。可在 `[translation]` 調整 `context_max_sentences`、`context_max_characters`、`context_max_age_seconds`。
 - `[translation] model_type` 可設 `default`（不指定，交由 DeepL 選擇）、`latency_optimized`、`quality_optimized` 或 `prefer_quality_optimized`；支援情況依語言對與帳戶而定。品質模式可能增加延遲，需實際比較。
 - `[translation] glossary_id` 可填入既有且符合語言對的 DeepL 術語表 ID；空字串代表停用。本程式不會自動建立術語表。`[stt] vocab` 是辨識提示，與翻譯術語表不同。

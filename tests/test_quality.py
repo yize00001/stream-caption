@@ -1,6 +1,8 @@
 import json
 import unittest
 
+import numpy as np
+
 from stream_caption.audio import SAMPLE_RATE
 from stream_caption.quality import SpeechSegment, Transcription, SegmentHistory, TranslationContext
 from stream_caption.settings import STTSettings, TranslationSettings
@@ -11,6 +13,56 @@ def speech(text, start=0, end=1, logprob=-0.1, no_speech=0.01, compression=1.0):
 
 
 class QualityTests(unittest.TestCase):
+    def test_reported_fluent_hallucination_rejected_with_sparse_vad_audio(self):
+        for ratio in (0.26, 0.17):
+            segment = speech('ご視聴ありがとうございました', logprob=-0.55, no_speech=0.74)
+            self.assertEqual(segment.rejection_reason(STTSettings(), amplitude=0.0105,
+                silence_threshold=0.003, speech_ratio=ratio), 'sparse_audio_and_no_speech')
+
+    def test_other_reported_score_patterns_and_short_speech_remain_eligible(self):
+        for logprob, no_speech, ratio in (
+            (-0.56, 0.64, 0.84), (-0.48, 0.65, 0.62),
+            (-0.71, 0.42, 0.49), (-0.35, 0.32, 0.42),
+            (-0.20, 0.05, 0.10),
+        ):
+            with self.subTest(logprob=logprob, no_speech=no_speech, ratio=ratio):
+                self.assertEqual(speech('speech', logprob=logprob, no_speech=no_speech)
+                    .rejection_reason(STTSettings(), speech_ratio=ratio), '')
+
+    def test_sparse_vad_filter_can_be_disabled_without_disabling_other_checks(self):
+        segment = speech('speech', logprob=-0.55, no_speech=0.74)
+        for settings in (STTSettings(min_speech_ratio=0), STTSettings(quality_filter=False)):
+            self.assertEqual(segment.rejection_reason(settings, speech_ratio=0.17), '')
+        self.assertEqual(speech('bad', logprob=-2, no_speech=0.9).rejection_reason(
+            STTSettings(min_speech_ratio=0), speech_ratio=0.17), 'low_probability_and_no_speech')
+
+    def test_confident_text_in_silent_part_of_a_loud_window_is_rejected(self):
+        audio = np.concatenate((np.full(SAMPLE_RATE, 0.02), np.zeros(SAMPLE_RATE)))
+        for text in ('ご視聴ありがとうございました', 'お疲れ様でした'):
+            with self.subTest(text=text):
+                segment = speech(text, start=1.2, end=1.8)
+                self.assertGreater(np.abs(audio).mean(), 0.003)
+                amplitude = segment.audio_amplitude(audio)
+                self.assertEqual(segment.rejection_reason(
+                    STTSettings(), amplitude=amplitude, silence_threshold=0.003),
+                    'segment_below_volume')
+
+    def test_real_closing_phrases_and_alignment_drift_are_not_blacklisted(self):
+        audio = np.zeros(SAMPLE_RATE * 2)
+        audio[SAMPLE_RATE:round(SAMPLE_RATE * 1.8)] = 0.02
+        for text in ('ご視聴ありがとうございました', 'お疲れ様でした'):
+            segment = speech(text, start=0.9, end=1.8)
+            self.assertEqual(segment.rejection_reason(
+                STTSettings(), amplitude=segment.audio_amplitude(audio),
+                silence_threshold=0.003), '')
+
+    def test_segment_energy_filter_honors_disable_and_invalid_spans(self):
+        segment = speech('quiet speech')
+        self.assertEqual(segment.rejection_reason(
+            STTSettings(quality_filter=False), amplitude=0, silence_threshold=0.003), '')
+        self.assertIsNone(speech('outside', start=3, end=4).audio_amplitude(np.ones(SAMPLE_RATE)))
+        self.assertIsNone(speech('invalid', start=float('nan')).audio_amplitude(np.ones(SAMPLE_RATE)))
+
     def test_joint_low_quality_evidence_rejected_without_banning_greetings(self):
         settings = STTSettings()
         self.assertEqual(speech('こんにちは').rejection_reason(settings), '')

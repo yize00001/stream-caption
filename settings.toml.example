@@ -30,16 +30,19 @@ use_previous_text = false # Avoid prompting Whisper with the previous caption
 quality_filter = true    # Conservative joint checks; scores are not accuracy percentages
 min_avg_logprob = -1.0
 max_no_speech_prob = 0.6
+min_speech_ratio = 0.3   # Sparse+high no_speech: reject; sparse captions need confirmation; 0 disables both
 max_compression_ratio = 2.4
+hallucination_silence_seconds = 1.0 # Anomalous word timing near silence; 0 disables this heuristic
 stabilize_captions = true  # Grow the pending audio buffer and revise one caption in place
 caption_buffer_seconds = 8 # Buffer cap, rounded to chunks; at least audio.window_seconds
 caption_silence_seconds = 0.8
-caption_stability_passes = 2 # Observations before a draft appears; silence may finalize sooner
+caption_stability_passes = 2 # Draft observations; sparse candidates need at least 2 even to finalize
 # vocab = [              # Uncomment to add proper nouns for better recognition
 #     "にじさんじ", "ホロライブ",
 # ]
 
 [translation]
+timeout_seconds = 4.0   # Total caller wait; late results ignored, one unfinished request at most
 source_lang = "auto"    # "auto" or: ja en ko zh fr de
 target_lang = "zh-TW"   # zh-TW zh-CN en ja ko fr de
 context_max_sentences = 3

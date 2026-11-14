@@ -1,11 +1,17 @@
 import os
 from dataclasses import dataclass
 import deepl
+import deepl.http_client
 from opencc import OpenCC
 from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# SDK connect/read timeouts are not wall-clock deadlines. The pipeline has its
+# own bounded caller wait; disabling SDK retry loops also speeds up recovery.
+deepl.http_client.max_network_retries = 0
+deepl.http_client.min_connection_timeout = 3.0
 
 _cc = OpenCC("s2twp")  # Simplified → Traditional Chinese (Taiwan)
 
@@ -43,6 +49,8 @@ if _deepl_api_key:
 _sakura_client = OpenAI(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
     api_key="ollama",
+    timeout=3.0,
+    max_retries=0,
 )
 
 

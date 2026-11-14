@@ -40,7 +40,9 @@ class STTSettings:
     quality_filter: bool = True
     min_avg_logprob: float = -1.0
     max_no_speech_prob: float = 0.6
+    min_speech_ratio: float = 0.3  # Reject sparse VAD audio only with high no-speech probability
     max_compression_ratio: float = 2.4
+    hallucination_silence_seconds: float = 1.0  # 0 disables Whisper's anomaly/silence heuristic
     stabilize_captions: bool = True
     caption_buffer_seconds: int = 8
     caption_silence_seconds: float = 0.8
@@ -55,6 +57,7 @@ class LogSettings:
 
 @dataclass
 class TranslationSettings:
+    timeout_seconds: float = 4.0  # Caller deadline across primary and fallback translation
     source_lang: str = "auto"   # "auto" or ISO 639-1: ja en ko zh fr de
     target_lang: str = "zh-TW"  # zh-TW zh-CN en ja ko fr de
     context_max_sentences: int = 3
@@ -106,7 +109,7 @@ def validate_settings(s: Settings) -> None:
         ("audio", ("window_seconds", "step_seconds", "min_text_length")),
         ("overlay", ("width", "height", "font_size_zh", "font_size_ja", "auto_hide_seconds")),
         ("stt", ("beam_size", "caption_buffer_seconds", "caption_stability_passes", "caption_silence_seconds")),
-        ("translation", ("context_max_sentences", "context_max_characters", "context_max_age_seconds")),
+        ("translation", ("context_max_sentences", "context_max_characters", "context_max_age_seconds", "timeout_seconds")),
     ):
         for name in names:
             if getattr(getattr(s, section), name) <= 0:
@@ -115,6 +118,7 @@ def validate_settings(s: Settings) -> None:
         raise SettingsError("audio.window_seconds: must be an integer multiple of audio.step_seconds")
     for key, value in (("audio.silence_threshold", s.audio.silence_threshold),
                        ("stt.max_no_speech_prob", s.stt.max_no_speech_prob),
+                       ("stt.min_speech_ratio", s.stt.min_speech_ratio),
                        ("overlay.opacity", s.overlay.opacity)):
         if not 0 <= value <= 1:
             raise SettingsError(f"{key}: must be between 0 and 1")
@@ -122,6 +126,8 @@ def validate_settings(s: Settings) -> None:
         raise SettingsError("stt.min_avg_logprob: must be zero or negative")
     if s.stt.max_compression_ratio <= 0:
         raise SettingsError("stt.max_compression_ratio: must be greater than zero")
+    if s.stt.hallucination_silence_seconds < 0:
+        raise SettingsError("stt.hallucination_silence_seconds: must be zero or positive")
     if s.translation.model_type not in (
         "default", "latency_optimized", "quality_optimized", "prefer_quality_optimized"
     ):

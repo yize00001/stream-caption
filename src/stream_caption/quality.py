@@ -5,6 +5,8 @@ import re
 from collections import deque
 from dataclasses import asdict, dataclass
 
+import numpy as np
+
 from stream_caption.audio import SAMPLE_RATE
 
 
@@ -37,17 +39,44 @@ class SpeechSegment:
     compression_ratio: float
     words: tuple[SpeechWord, ...] = ()
 
-    def rejection_reason(self, settings):
+    def audio_amplitude(self, audio):
+        """Measure the original segment span, with 150 ms for alignment drift.
+
+        Window-wide volume can hide a silent hallucination after real speech.
+        This is an energy check, not a speech/music classifier.
+        """
+        if not math.isfinite(self.start) or not math.isfinite(self.end):
+            return None
+        start = max(0, math.floor((self.start - 0.15) * SAMPLE_RATE))
+        end = min(len(audio), math.ceil((self.end + 0.15) * SAMPLE_RATE))
+        if self.end <= self.start or self.end <= 0 or self.start >= len(audio) / SAMPLE_RATE:
+            return None
+        samples = audio[start:end]
+        return float(np.abs(samples).mean()) if samples.size else None
+
+    def rejection_reason(self, settings, *, amplitude=None, silence_threshold=0.0,
+                         speech_ratio=None):
         values = (self.start, self.end, self.avg_logprob,
                   self.no_speech_prob, self.compression_ratio)
         if not all(math.isfinite(value) for value in values) or self.end <= self.start:
             return "invalid_segment"
         if not settings.quality_filter:
             return ""
+        if amplitude is not None:
+            if not math.isfinite(amplitude):
+                return "invalid_audio"
+            if amplitude < silence_threshold:
+                return "segment_below_volume"
         # Joint evidence, rather than a phrase blacklist or a confidence guarantee.
         low_probability = self.avg_logprob < settings.min_avg_logprob
         if low_probability and self.no_speech_prob > settings.max_no_speech_prob:
             return "low_probability_and_no_speech"
+        # High no-speech scores can coexist with fluent, confident hallucinations.
+        # VAD coverage is window-level evidence, not a per-segment confidence.
+        if (speech_ratio is not None and math.isfinite(speech_ratio)
+                and speech_ratio < settings.min_speech_ratio
+                and self.no_speech_prob > settings.max_no_speech_prob):
+            return "sparse_audio_and_no_speech"
         if low_probability and self.compression_ratio > settings.max_compression_ratio:
             return "low_probability_and_repetition"
         return ""
