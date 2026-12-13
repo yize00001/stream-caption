@@ -189,6 +189,77 @@ class CaptionAssemblerTests(unittest.TestCase):
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0].text, '前半の話まだ続く話です')
 
+    def test_confirmed_pause_splits_without_losing_continuation(self):
+        a = CaptionAssembler()
+        first = segment('今日は晴れです。', 0, 1)
+        self.assertEqual(a.observe([first, segment('次の話', 2, 3.9)], 0, 4*SAMPLE_RATE, 'ja'), [])
+        second = segment('次の話をします', 2.1, 5.9)
+        updates = a.observe([first, second], 0, 6*SAMPLE_RATE, 'ja')
+        self.assertEqual([(u.text, u.reason) for u in updates], [(first.text, 'speech_gap')])
+        self.assertEqual(a.confirmed_gaps, 1)
+        tail = a.observe([first, second], 0, 8*SAMPLE_RATE, 'ja')
+        self.assertEqual([u.text for u in tail], [second.text])
+        self.assertNotEqual(tail[0].caption_id, updates[0].caption_id)
+
+    def test_unstable_gap_or_corrected_negation_does_not_split(self):
+        for text, start in [('参加できます', 2.6), ('参加できません', 2)]:
+            a = CaptionAssembler()
+            a.observe([segment('参加できます', 0, 1), segment('明日', 2, 4)], 0, 4*SAMPLE_RATE, 'ja')
+            updates = a.observe([segment(text, 0, 1), segment('明日です', start, 6)],
+                                0, 6*SAMPLE_RATE, 'ja')
+            self.assertEqual([u.text for u in updates], [text + '明日です'])
+            self.assertFalse(updates[0].final)
+
+    def test_conflicting_sparse_guesses_do_not_confirm_each_other(self):
+        a = CaptionAssembler()
+        for end, text in [(4, 'ご視聴ありがとうございました'), (6, 'お疲れ様でした')]:
+            self.assertEqual(a.observe([segment(text, 0, 1)], 0, end*SAMPLE_RATE, 'ja',
+                                       requires_confirmation=True), [])
+        self.assertEqual(a.advance(8), [])
+        self.assertEqual(a.sparse_conflicts, 1)
+
+    def test_sparse_confirmation_ignores_spacing_and_trailing_punctuation(self):
+        a = CaptionAssembler()
+        a.observe([segment('誰 から', 0, 1)], 0, 4*SAMPLE_RATE, 'ja', requires_confirmation=True)
+        updates = a.observe([segment('誰から？', 0.1, 1.1)], 0, 6*SAMPLE_RATE, 'ja',
+                            requires_confirmation=True)
+        self.assertEqual([u.text for u in updates], ['誰から？'])
+
+    def test_timed_cjk_clause_replay_keeps_new_words_and_suppresses_second_replay(self):
+        a = CaptionAssembler(stability_passes=1)
+        a.observe([segment('まずは説明します', 0, 3)], 0, 4*SAMPLE_RATE, 'ja')
+        words = (SpeechWord('説明します、', 0, 1, .9), SpeechWord('次はこちら', 1, 2, .9))
+        replay = segment('説明します、次はこちら', 0, 2, words)
+        updates = a.observe([replay], 2*SAMPLE_RATE, 6*SAMPLE_RATE, 'ja')
+        self.assertEqual([u.text for u in updates], ['次はこちら'])
+        self.assertEqual(a.trimmed_replays, 1)
+        self.assertEqual(a.observe([replay], 2*SAMPLE_RATE, 7*SAMPLE_RATE, 'ja'), [])
+
+    def test_cjk_replay_without_boundary_evidence_stays_whole(self):
+        for start, boundary, punctuation in [(3, 4, '、'), (2, 2.5, '、'), (2, 3, '')]:
+            a = CaptionAssembler(stability_passes=1)
+            a.observe([segment('まずは説明します', 0, 3)], 0, 4*SAMPLE_RATE, 'ja')
+            words = (SpeechWord('説明します', start, boundary, .9),
+                     SpeechWord('次はこちら', boundary, 5, .9))
+            text = '説明します' + punctuation + '次はこちら'
+            updates = a.observe([segment(text, start, 5, words)], 0, 6*SAMPLE_RATE, 'ja')
+            self.assertEqual([u.text for u in updates], [text])
+
+    def test_sparse_conflict_cannot_replace_visible_draft(self):
+        a = CaptionAssembler()
+        self.observe(a, '一緒に行きます', 2)
+        draft = self.observe(a, '一緒に行きます', 4)[0]
+        updates = a.observe([segment('お疲れ様でした', 0, 3)], 0, 6*SAMPLE_RATE, 'ja',
+                            requires_confirmation=True)
+        self.assertEqual([(u.caption_id, u.text, u.final) for u in updates],
+                         [(draft.caption_id, draft.text, True)])
+
+    def test_sealed_history_does_not_cross_languages(self):
+        a = CaptionAssembler(stability_passes=1)
+        for lang in ('ja', 'zh'):
+            updates = a.observe([segment('東京', 0, 1)], 0, 4*SAMPLE_RATE, lang)
+            self.assertEqual(updates[0].language, lang)
+
 
 if __name__ == '__main__':
     unittest.main()

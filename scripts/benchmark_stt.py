@@ -147,8 +147,9 @@ def main():
                             'window_end_seconds': end / 16000, 'stt_ms': elapsed, 'speech_ratio': ratio,
                             'decisions': decisions, **result.diagnostics()}), ensure_ascii=False) + '\n')
                         windows.flush()
-                        if not accepted and result.segments:
-                            assembler.reject_unpublished(result.segments, window_start)
+                        rejected = [seg for seg in result.segments if seg not in accepted]
+                        if rejected:
+                            assembler.reject_unpublished(rejected, window_start)
                         clip_updates.extend(assembler.observe(accepted, window_start, end, 'ja',
                                                               requires_confirmation=requires_confirmation))
                         counts['stt_windows'] += 1
@@ -156,6 +157,7 @@ def main():
                     while len(chunks) > 1 and chunks[0][0] + step <= retain:
                         chunks.popleft()
                 # Clip boundaries are synthetic. Do not force-finalize pending content here.
+                counts.update(assembler.counters())
                 counts['unconfirmed_sparse_discards'] += assembler.discarded_unconfirmed
                 counts['rejected_pending_discards'] += assembler.discarded_rejected
                 counts['updates'] += len(clip_updates)

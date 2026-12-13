@@ -440,6 +440,23 @@ class PipelineTests(unittest.TestCase):
         overlay.translated.assert_called_once()
         self.assertEqual(overlay.translated.call_args.args[1], '本当の発言です')
 
+    def test_rejected_candidate_and_real_speech_in_same_window(self):
+        candidate = SpeechSegment('お疲れ様でした', 0, 0.7, -0.55, 0.5, 1)
+        rejected = SpeechSegment('お疲れ様でした。', 0, 0.7, -1.5, 0.92, 1)
+        real = SpeechSegment('次に進みます', 1.8, 2.9, -0.1, 0.1, 1)
+        transcribe = Mock(side_effect=[
+            Transcription((candidate,), 'ja', 0.99, 1),
+            Transcription((rejected, real), 'ja', 0.99, 2),
+            Transcription((), 'ja', 0.99, 0),
+        ])
+        translate = Mock(return_value='translation')
+        overlay = self.run_pipeline(transcribe, translate,
+            configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
+        translate.assert_called_once()
+        self.assertEqual(translate.call_args.args[0], real.text)
+        self.assertEqual(overlay.pending.call_args.args[1], real.text)
+        self.assertEqual(translate.call_args.kwargs['context_source'], '')
+
     def test_real_recorded_later_rejection_cannot_finalize_previous_false_candidate(self):
         phrase = SpeechSegment('ご視聴ありがとうございました', 0.05, 1.03,
                                -0.57421875, 0.92822265625, 0.857142857)

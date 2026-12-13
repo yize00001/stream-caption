@@ -109,6 +109,13 @@ class QualityTests(unittest.TestCase):
         fresh = speech('new', 1, 2)
         self.assertEqual(history.select([speech('old'), fresh], SAMPLE_RATE), [fresh])
 
+    def test_late_request_does_not_read_or_replace_future_context(self):
+        context = TranslationContext(TranslationSettings())
+        context.add('later', 'translation', 'ja', 10)
+        self.assertEqual(context.get('ja', 8), ('', ''))
+        context.add('stale', 'obsolete', 'en', 9)
+        self.assertEqual(context.get('ja', 11), ('later', 'translation'))
+
     def test_context_keeps_recent_pairs_with_limits(self):
         context = TranslationContext(TranslationSettings(context_max_sentences=2))
         for index in range(3):

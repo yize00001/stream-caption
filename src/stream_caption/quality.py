@@ -141,6 +141,10 @@ class TranslationContext:
         self._last_time = None
 
     def get(self, language, now):
+        # Priority dispatch can serve a newer final before an older draft.
+        # Never leak later dialogue backwards or evict it on a stale request.
+        if self._last_time is not None and now < self._last_time:
+            return "", ""
         if (language != self._language or self._last_time is None
                 or now - self._last_time > self._settings.context_max_age_seconds):
             self.clear()
@@ -150,6 +154,8 @@ class TranslationContext:
         return tuple("\n".join(item[index] for item in self._items) for index in (0, 1))
 
     def add(self, source, target, language, now):
+        if self._last_time is not None and now < self._last_time:
+            return
         self.get(language, now)
         limit = self._settings.context_max_characters
         # Keep complete pairs. A single oversized pair is not useful bounded context.

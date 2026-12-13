@@ -456,6 +456,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 requires_confirmation = (settings.stt.quality_filter
                                          and speech_ratio < settings.stt.min_speech_ratio)
                 quality_segments = []
+                rejected_segments = []
                 decisions = []
                 segment_amplitudes = []
                 for segment in transcription.segments:
@@ -471,6 +472,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     if not reason:
                         quality_segments.append(segment)
                     else:
+                        rejected_segments.append(segment)
                         print(f"[FILTER] {reason} logprob={segment.avg_logprob:.4f} "
                               f"no_speech={segment.no_speech_prob:.4f} "
                               f"amplitude={segment_amplitude} speech_ratio={speech_ratio:.4f} "
@@ -522,8 +524,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     continue
                 if stabilize:
                     effective_src = transcription.language if src == "auto" else src
-                    if (not quality_segments and transcription.segments
-                            and assembler.reject_unpublished(transcription.segments, window_start)):
+                    if rejected_segments and assembler.reject_unpublished(rejected_segments, window_start):
                         print("[FILTER] rejected_pending_hypothesis")
                         _diagnose(diagnostics_file, event="caption_discard",
                                   reason="rejected_pending_hypothesis", count=1)
@@ -534,6 +535,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     report_unconfirmed_discard(discarded_before)
                     _diagnose(diagnostics_file, event="caption_assembly",
                               pending=assembler.pending, update_count=len(updates),
+                              counters=assembler.counters(),
                               window_start_sample=window_start, window_end_sample=chunk.end_sample)
                     publish(updates, chunk, window_start, stt_ms)
                     trim_sealed_audio()
