@@ -46,7 +46,7 @@ class FakeMic:
 
 class PipelineTests(unittest.TestCase):
     def run_pipeline(self, transcribe, translate, overlay=None, pause=None, stop_after=1,
-                     configure=None, recording_factory=None, warmup=None):
+                     configure=None, recording_factory=None, warmup=None, stop_on_source=False):
         settings = Settings()
         settings.audio.window_seconds = 2
         settings.audio.step_seconds = 1
@@ -61,11 +61,13 @@ class PipelineTests(unittest.TestCase):
         def on_upsert(cid, source, target, **kwargs):
             if target == '[翻譯中]':
                 overlay.pending(cid, source, target, **kwargs)
+                if stop_on_source and overlay.pending.call_count >= stop_after:
+                    stop.set()
                 return
             overlay.translated(cid, source, target, **kwargs)
             if not settings.stt.stabilize_captions:
                 overlay.completed(source, target)
-            if overlay.translated.call_count >= stop_after:
+            if not stop_on_source and overlay.translated.call_count >= stop_after:
                 stop.set()
 
         overlay.upsert.side_effect = on_upsert
@@ -106,6 +108,31 @@ class PipelineTests(unittest.TestCase):
                 self.assertFalse(mic.closed_while_active)
                 self.assertFalse(any(t.name == 'audio-record' and t.is_alive() for t in threading.enumerate()))
         return overlay
+
+    def test_slow_recognition_keeps_valid_result_and_already_queued_audio(self):
+        @contextmanager
+        def scripted(mic, audio_q, pause, step):
+            for i in range(4):
+                audio_q.put_nowait(AudioChunk(0, i * SAMPLE_RATE, np.ones(SAMPLE_RATE), float(i)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        transcribe = Mock(side_effect=[('first part', 'en'), ('first part completed', 'en'),
+                                       ('next sentence', 'en')])
+        def configure(settings):
+            settings.stt.stabilize_captions = True
+            settings.stt.caption_buffer_seconds = 3
+            settings.stt.caption_stability_passes = 1
+
+        clock = types.SimpleNamespace(monotonic=app.time.monotonic,
+                                      perf_counter=Mock(side_effect=[0, .4, 1, 7.1, 8, 8.5]))
+        with patch.object(app, 'time', clock):
+            overlay = self.run_pipeline(transcribe, lambda text, **kwargs: text,
+                                        stop_after=3, configure=configure, recording_factory=scripted,
+                                        stop_on_source=True)
+        self.assertEqual(transcribe.call_count, 3)
+        self.assertEqual([c.args[1] for c in overlay.pending.call_args_list],
+                         ['first part', 'first part completed', 'next sentence'])
+        self.assertTrue(overlay.pending.call_args_list[1].kwargs['final'])
 
     def test_two_second_window_reaches_stt(self):
         def transcribe(model, audio, **kwargs):

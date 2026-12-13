@@ -54,6 +54,18 @@ class SpeechSegment:
         samples = audio[start:end]
         return float(np.abs(samples).mean()) if samples.size else None
 
+    def _compressed_cjk_word(self):
+        # Japanese alignment tokens can contain an entire phrase. Ignore ordinary
+        # subwords and require corroborating unusually stretched adjacent timing.
+        for previous, word in zip(self.words, self.words[1:]):
+            if (self.start <= previous.start < previous.end <= word.start <= word.end
+                    and word.end <= self.end + 0.02
+                    and previous.end - previous.start >= 0.75
+                    and word.end - word.start <= 0.15
+                    and len(re.findall(r'[\u3040-\u30ff\u3400-\u9fff]', word.word)) >= 8):
+                return True
+        return False
+
     def rejection_reason(self, settings, *, amplitude=None, silence_threshold=0.0,
                          speech_ratio=None):
         values = (self.start, self.end, self.avg_logprob,
@@ -77,6 +89,9 @@ class SpeechSegment:
                 and speech_ratio < settings.min_speech_ratio
                 and self.no_speech_prob > settings.max_no_speech_prob):
             return "sparse_audio_and_no_speech"
+        if (self.no_speech_prob > settings.max_no_speech_prob
+                and self._compressed_cjk_word()):
+            return "compressed_word_and_no_speech"
         if low_probability and self.compression_ratio > settings.max_compression_ratio:
             return "low_probability_and_repetition"
         return ""

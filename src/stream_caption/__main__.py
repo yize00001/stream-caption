@@ -483,8 +483,6 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 status = "accepted"
                 if stop_evt.is_set() or not pause_evt.accepts(generation):
                     status = "obsolete"
-                elif stt_ms > 5000:
-                    status = "slow_stt"
                 elif not quality_segments:
                     status = "no_accepted_speech"
                 elif not fresh:
@@ -504,22 +502,18 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                           f"speech_ratio={speech_ratio:.4f} confirm={requires_confirmation and stabilize} {scores}")
                 _diagnose(diagnostics_file, event="stt", status=status,
                           window_start_sample=window_start, window_end_sample=chunk.end_sample,
-                          stt_ms=stt_ms, decisions=decisions, selected_text=src_text,
+                          stt_ms=stt_ms, slow_stt=stt_ms > 5000,
+                          decisions=decisions, selected_text=src_text,
                           amplitude=amplitude,
                           segment_amplitudes=segment_amplitudes,
                           speech_ratio=speech_ratio,
                           requires_confirmation=requires_confirmation and stabilize,
                           **transcription.diagnostics())
                 report_waiting(status, amplitude)
-                if status == "slow_stt":
-                    audio_chunks.clear()
-                    drain_audio(audio_q)
-                    translations.reset(context.clear, mark_missing=True)
-                    history.clear()
-                    assembler.clear()
-                    prev_src = ""
-                    last_audio_end = None
-                    print(f"[WARN] STT took {stt_ms:.0f}ms, flushed stale audio buffer")
+                if stt_ms > 5000 and status != "obsolete":
+                    # The capture queue is bounded and already drops its oldest chunk
+                    # on overflow. Reset only on actual discontinuities, not latency.
+                    print(f"[WARN] STT took {stt_ms:.0f}ms; processing buffered audio")
                 if status not in ("accepted", "no_accepted_speech"):
                     continue
                 if stabilize:

@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from stream_caption.audio import SAMPLE_RATE
-from stream_caption.quality import SpeechSegment, Transcription, SegmentHistory, TranslationContext
+from stream_caption.quality import SpeechSegment, SpeechWord, Transcription, SegmentHistory, TranslationContext
 from stream_caption.settings import STTSettings, TranslationSettings
 
 
@@ -13,6 +13,17 @@ def speech(text, start=0, end=1, logprob=-0.1, no_speech=0.01, compression=1.0):
 
 
 class QualityTests(unittest.TestCase):
+    def test_compressed_alignment_needs_both_high_no_speech_and_timing_anomaly(self):
+        for ns, end, enabled, expected in [
+                (.77, 1.12, True, 'compressed_word_and_no_speech'),
+                (.77, 2.6, True, ''), (.1, 1.12, True, ''), (.77, 1.12, False, '')]:
+            with self.subTest(ns=ns, end=end, enabled=enabled):
+                words = (SpeechWord('聴', 0, 1, .99),
+                         SpeechWord('ありがとうございました', 1, end, .99))
+                segment = SpeechSegment('聴ありがとうございました', 0, end, -.4, ns, 1, words)
+                self.assertEqual(segment.rejection_reason(STTSettings(quality_filter=enabled),
+                                                          speech_ratio=.9), expected)
+
     def test_reported_fluent_hallucination_rejected_with_sparse_vad_audio(self):
         for ratio in (0.26, 0.17):
             segment = speech('ご視聴ありがとうございました', logprob=-0.55, no_speech=0.74)

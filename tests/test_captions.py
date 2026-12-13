@@ -260,6 +260,22 @@ class CaptionAssemblerTests(unittest.TestCase):
             updates = a.observe([segment('東京', 0, 1)], 0, 4*SAMPLE_RATE, lang)
             self.assertEqual(updates[0].language, lang)
 
+    def test_unpunctuated_replay_needs_exact_words_and_tight_boundary(self):
+        for boundary, expected in [(2.02, '次に行こう'), (2.4, '先に説明します次に行こう')]:
+            a = CaptionAssembler(stability_passes=1)
+            a.observe([segment('それでは先に説明します', 0, 2)], 0, 4*SAMPLE_RATE, 'ja')
+            words = (SpeechWord('先に', 1, 1.3, .9), SpeechWord('説明', 1.3, 1.6, .9),
+                     SpeechWord('します', 1.6, boundary, .9), SpeechWord('次に行こう', boundary, 3, .9))
+            incoming = segment('先に説明します次に行こう', 1, 3, words)
+            self.assertEqual(a.observe([incoming], 0, 5*SAMPLE_RATE, 'ja')[0].text, expected)
+
+    def test_complete_replayed_suffix_removed_only_on_same_audio(self):
+        a = CaptionAssembler(stability_passes=1)
+        a.observe([segment('それでは説明します', 0, 2)], 0, 4*SAMPLE_RATE, 'ja')
+        suffix = segment('説明します', 1, 2.02, (SpeechWord('説明します', 1, 2.02, .9),))
+        self.assertEqual(a.observe([suffix], 0, 5*SAMPLE_RATE, 'ja'), [])
+        self.assertEqual(a.observe([suffix], 3*SAMPLE_RATE, 7*SAMPLE_RATE, 'ja')[0].text, suffix.text)
+
 
 if __name__ == '__main__':
     unittest.main()

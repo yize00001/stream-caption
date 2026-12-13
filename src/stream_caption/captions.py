@@ -59,7 +59,7 @@ class CaptionAssembler:
     """Each observation must include the whole unsealed utterance's audio.
 
     Japanese/Chinese/Korean alignment entries may be subword pieces. Keep complete
-    segments unless a timed, punctuated boundary confirms repeated context.
+    segments unless matching text and alignment confirm repeated context.
     """
 
     def __init__(self, *, max_buffer_seconds=8, silence_seconds=0.8,
@@ -98,13 +98,42 @@ class CaptionAssembler:
                    for old in self._sealed_pieces)
 
     def _trim_replay(self, piece, words, offset):
-        """Keep the entire segment unless a timed clause matches a sealed suffix."""
+        """Trim a replay only at a supported boundary in the same audio."""
         if not words or not self._sealed_pieces:
             return piece
         candidates = [old for old in reversed(self._sealed_pieces)
-                      if old.start - 0.25 <= piece.start < old.end < piece.end]
+                      if old.start - 0.25 <= piece.start < old.end]
         if not candidates:
             return piece
+        # A shifted window can replay just the last clause as a whole segment.
+        key = _key(piece.text)
+        if len(key) >= 5 and piece.end - piece.start >= 0.4 and any(
+                abs(piece.end - old.end) <= 0.2 and _same_audio(old, piece)
+                and _key(old.text).endswith(key) and _key(old.text) != key
+                for old in candidates):
+            self.trimmed_replays += 1
+            return _Piece('', piece.end, piece.end)
+
+        # Without punctuation, require a longer exact match across several
+        # tokens and a tighter time boundary. Never split an alignment token.
+        if (''.join(w.word for w in words).strip() == piece.text.strip()
+                and all(0 <= w.start <= w.end and math.isfinite(w.end) for w in words)
+                and all(a.end <= b.start for a, b in zip(words, words[1:]))):
+            text = piece.text.strip()
+            aligned = ''
+            for i, word in enumerate(words[:-1]):
+                aligned += word.word
+                prefix = _key(aligned)
+                boundary = offset + word.end
+                next_start = offset + words[i+1].start
+                if (i >= 2 and len(prefix) >= 7
+                        and piece.start + 0.5 <= boundary <= next_start < piece.end
+                        and any(abs(boundary - old.end) <= 0.1
+                                and _key(old.text).endswith(prefix) for old in candidates)):
+                    tail = text[len(aligned.lstrip()):].lstrip()
+                    if tail and tail[0].isalnum():
+                        self.trimmed_replays += 1
+                        return _Piece(tail, next_start, piece.end)
         for match in re.finditer(r'[。！？!?、，,]+\s*', piece.text):
             tail = piece.text[match.end():]
             prefix = piece.text[:match.end()].rstrip(' 。！？!?、，,')
