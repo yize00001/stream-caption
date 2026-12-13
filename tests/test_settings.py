@@ -43,7 +43,12 @@ class SettingsTests(unittest.TestCase):
             ('[stt]\nquality_filter = "true"', 'stt.quality_filter'),
             ('[stt]\nmin_avg_logprob = 1', 'stt.min_avg_logprob'),
             ('[stt]\nmax_no_speech_prob = 1.1', 'stt.max_no_speech_prob'),
+            ('[stt]\nmin_speech_ratio = -0.1', 'stt.min_speech_ratio'),
+            ('[stt]\nmin_speech_ratio = 1.1', 'stt.min_speech_ratio'),
+            ('[stt]\nmin_speech_ratio = nan', 'stt.min_speech_ratio'),
             ('[stt]\nmax_compression_ratio = 0', 'stt.max_compression_ratio'),
+            ('[stt]\nhallucination_silence_seconds = -1', 'stt.hallucination_silence_seconds'),
+            ('[stt]\nhallucination_silence_seconds = nan', 'stt.hallucination_silence_seconds'),
             ('[stt]\nstabilize_captions = "true"', 'stt.stabilize_captions'),
             ('[stt]\ncaption_buffer_seconds = 0', 'stt.caption_buffer_seconds'),
             ('[stt]\ncaption_silence_seconds = 0', 'stt.caption_silence_seconds'),
@@ -52,6 +57,8 @@ class SettingsTests(unittest.TestCase):
             ('[translation]\ncontext_max_sentences = 0', 'translation.context_max_sentences'),
             ('[translation]\ncontext_max_characters = -1', 'translation.context_max_characters'),
             ('[translation]\ncontext_max_age_seconds = 0', 'translation.context_max_age_seconds'),
+            ('[translation]\ntimeout_seconds = 0', 'translation.timeout_seconds'),
+            ('[translation]\ntimeout_seconds = nan', 'translation.timeout_seconds'),
             ('[translation]\nmodel_type = "invalid"', 'translation.model_type'),
             ('[log]\nenabled = "false"', 'log.enabled'),
             ('[log]\ndiagnostics_enabled = 1', 'log.diagnostics_enabled'),
@@ -68,6 +75,10 @@ class SettingsTests(unittest.TestCase):
     def test_malformed_toml_is_configuration_error(self):
         with self.assertRaises(SettingsError):
             self.load_text('[audio')
+
+    def test_hallucination_silence_heuristic_can_be_disabled(self):
+        settings = self.load_text('[stt]\nhallucination_silence_seconds = 0')
+        self.assertEqual(settings.stt.hallucination_silence_seconds, 0)
 
 
 if __name__ == "__main__":

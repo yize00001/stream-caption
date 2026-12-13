@@ -10,6 +10,57 @@ def segment(text, start, end, words=()):
 
 
 class CaptionAssemblerTests(unittest.TestCase):
+    def test_later_rejection_of_same_audio_invalidates_unpublished_hypothesis(self):
+        assembler = CaptionAssembler()
+        text = 'ご視聴ありがとうございました'
+        pieces = [segment(text, 0.05, 1.03)]
+        self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja'), [])
+        self.assertTrue(assembler.reject_unpublished([segment(text + '。', 0.05, 1.03)], 0))
+        self.assertEqual(assembler.observe([], 0, 6 * SAMPLE_RATE, 'ja'), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_rejected, 1)
+
+    def test_rejected_different_text_or_audio_does_not_erase_short_speech(self):
+        for text, offset in (('別の内容', 0), ('誰から', 5 * SAMPLE_RATE)):
+            assembler = CaptionAssembler()
+            self.assertEqual(self.observe(assembler, '誰から', 2), [])
+            self.assertFalse(assembler.reject_unpublished([segment(text, 0, 2)], offset))
+            self.assertEqual(assembler.advance(4)[0].text, '誰から')
+
+    def test_sparse_single_observation_is_not_finalized_by_silence(self):
+        assembler = CaptionAssembler()
+        self.assertEqual(assembler.observe([segment('ご視聴ありがとうございました', 0, 1)],
+            0, 4 * SAMPLE_RATE, 'ja', requires_confirmation=True), [])
+        self.assertEqual(assembler.advance(6), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_unconfirmed, 1)
+
+    def test_sparse_unconfirmed_hypothesis_cannot_escape_at_buffer_limit(self):
+        assembler = CaptionAssembler()
+        self.assertEqual(assembler.observe([segment('ご視聴ありがとうございました', 0, 1)],
+            0, 8 * SAMPLE_RATE, 'ja', requires_confirmation=True), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_unconfirmed, 1)
+
+    def test_sparse_short_phrase_survives_two_observations(self):
+        assembler = CaptionAssembler()
+        pieces = [segment('誰から', 0, 1)]
+        self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja',
+                                          requires_confirmation=True), [])
+        updates = assembler.observe(pieces, 0, 6 * SAMPLE_RATE, 'ja',
+                                    requires_confirmation=True)
+        self.assertEqual(updates[0].text, '誰から')
+        self.assertTrue(updates[0].final)
+        self.assertEqual(assembler.discarded_unconfirmed, 0)
+
+    def test_same_sparse_window_is_not_confirmation(self):
+        assembler = CaptionAssembler()
+        pieces = [segment('誰から', 0, 1)]
+        for _ in range(2):
+            self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja',
+                                              requires_confirmation=True), [])
+        self.assertEqual(assembler.advance(6), [])
+
     def observe(self, assembler, text, end, *, language='ja', speech_end=None):
         return assembler.observe([segment(text, 0, end if speech_end is None else speech_end)],
                                  0, int(end * SAMPLE_RATE), language)

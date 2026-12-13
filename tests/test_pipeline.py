@@ -16,6 +16,7 @@ from stream_caption import __main__ as app
 from stream_caption.audio import AudioChunk, PauseState, SAMPLE_RATE
 from stream_caption.settings import Settings, SettingsError
 from stream_caption.quality import SpeechSegment, SpeechWord, Transcription
+from stream_caption.translation_tasks import TranslationRunner
 
 
 class FakeMic:
@@ -37,7 +38,7 @@ class FakeMic:
             raise AssertionError('read after recorder closed')
         self.active = True
         try:
-            self.tick.wait(0.005)
+            self.tick.wait(0.025)
             return np.ones((numframes, 2), dtype=np.float32)
         finally:
             self.active = False
@@ -45,7 +46,7 @@ class FakeMic:
 
 class PipelineTests(unittest.TestCase):
     def run_pipeline(self, transcribe, translate, overlay=None, pause=None, stop_after=1,
-                     configure=None, recording_factory=None):
+                     configure=None, recording_factory=None, warmup=None):
         settings = Settings()
         settings.audio.window_seconds = 2
         settings.audio.step_seconds = 1
@@ -57,13 +58,14 @@ class PipelineTests(unittest.TestCase):
         pause = pause or PauseState()
         mic = FakeMic()
         overlay = overlay or Mock()
-        def on_push(*args):
-            if overlay.push.call_count >= stop_after:
-                stop.set()
-
-        overlay.push.side_effect = on_push
-        def on_upsert(*args, **kwargs):
-            if overlay.upsert.call_count >= stop_after:
+        def on_upsert(cid, source, target, **kwargs):
+            if target == '[翻譯中]':
+                overlay.pending(cid, source, target, **kwargs)
+                return
+            overlay.translated(cid, source, target, **kwargs)
+            if not settings.stt.stabilize_captions:
+                overlay.completed(source, target)
+            if overlay.translated.call_count >= stop_after:
                 stop.set()
 
         overlay.upsert.side_effect = on_upsert
@@ -88,6 +90,8 @@ class PipelineTests(unittest.TestCase):
             stack.enter_context(patch.object(app.sc, 'default_speaker', return_value=types.SimpleNamespace(id='fake', name='fake')))
             stack.enter_context(patch.object(app.sc, 'get_microphone', return_value=types.SimpleNamespace(recorder=lambda **kwargs: mic)))
             stack.enter_context(patch.object(app, '_load_model', return_value=object()))
+            stack.enter_context(patch.object(app, '_warm_up_model', side_effect=warmup, return_value=0))
+            stack.enter_context(patch.object(app, 'translation_runner', TranslationRunner()))
             stack.enter_context(patch.object(app, '_transcribe', side_effect=recognize))
             if recording_factory:
                 stack.enter_context(patch.object(app, 'recording', recording_factory))
@@ -109,7 +113,165 @@ class PipelineTests(unittest.TestCase):
             return 'fresh sentence', 'en'
 
         overlay = self.run_pipeline(transcribe, lambda *args, **kwargs: 'translation')
-        overlay.push.assert_called_once_with('fresh sentence', 'translation')
+        overlay.completed.assert_called_once_with('fresh sentence', 'translation')
+
+    def test_inflight_draft_promoted_without_duplicate_request(self):
+        release = threading.Event()
+        observations = 0
+        audio_queue = None
+
+        def enqueue(index):
+            audio_queue.put_nowait(AudioChunk(0, index * SAMPLE_RATE,
+                np.ones(SAMPLE_RATE, dtype=np.float32), float(index)))
+
+        @contextmanager
+        def scripted_recording(mic, queue, pause, step):
+            nonlocal audio_queue
+            audio_queue = queue
+            for index in range(4):
+                enqueue(index)
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        def recognize(*args, **kwargs):
+            nonlocal observations
+            observations += 1
+            if observations <= 2:
+                return 'continuous dialogue', 'en'
+            if observations == 3:
+                enqueue(4)
+            if observations == 4:
+                release.set()
+            return Transcription((), 'en', 0.99, 0)
+
+        def delayed(*args, **kwargs):
+            release.wait(2)
+            return 'final translation'
+
+        translate = Mock(side_effect=delayed)
+        try:
+            overlay = self.run_pipeline(recognize, translate,
+                configure=lambda s: setattr(s.stt, 'stabilize_captions', True),
+                recording_factory=scripted_recording)
+        finally:
+            release.set()
+        updates = overlay.upsert.call_args_list
+        self.assertEqual(len(updates), 3)
+        self.assertEqual(len({call.args[0] for call in updates}), 1)
+        self.assertEqual([call.kwargs['final'] for call in updates], [False, True, True])
+        self.assertEqual([call.args[2] for call in updates],
+                         ['[翻譯中]', '[翻譯中]', 'final translation'])
+        translate.assert_called_once()
+
+    def test_warmup_consumes_lazy_decoder_without_vad_or_captured_audio(self):
+        consumed = []
+        def segments():
+            consumed.append(True)
+            yield types.SimpleNamespace(text='ignored synthetic output')
+        model = Mock()
+        model.transcribe.return_value = (segments(), object())
+        app._warm_up_model(model, 4)
+        self.assertEqual(consumed, [True])
+        samples = model.transcribe.call_args.args[0]
+        self.assertEqual(len(samples), SAMPLE_RATE * 4)
+        self.assertFalse(np.any(samples))
+        self.assertFalse(model.transcribe.call_args.kwargs['vad_filter'])
+        self.assertEqual(model.transcribe.call_args.kwargs['beam_size'], 4)
+        self.assertFalse(model.transcribe.call_args.kwargs['condition_on_previous_text'])
+        self.assertEqual(model.transcribe.call_args.kwargs['max_new_tokens'], 8)
+
+    def test_warmup_finishes_before_capture_opens(self):
+        events = []
+        def warmup(model, beam_size):
+            events.append('warmup')
+            return 7000
+        @contextmanager
+        def scripted_recording(mic, audio_q, pause, step):
+            self.assertEqual(events, ['warmup'])
+            events.append('capture')
+            for index in range(2):
+                audio_q.put_nowait(AudioChunk(0, index * SAMPLE_RATE,
+                    np.ones(SAMPLE_RATE, dtype=np.float32), float(index)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+        self.run_pipeline(lambda *args, **kwargs: ('real sentence', 'en'),
+            lambda *args, **kwargs: 'translation', recording_factory=scripted_recording,
+            warmup=warmup)
+        self.assertEqual(events, ['warmup', 'capture'])
+
+    def test_empty_recognition_is_reported_while_waiting_for_first_caption(self):
+        results = iter([Transcription((), 'ja', 0.9, 0), ('real sentence', 'ja')])
+        with patch('builtins.print') as output:
+            self.run_pipeline(lambda *args, **kwargs: next(results),
+                              lambda *args, **kwargs: 'translation')
+        waiting = [call.args[0] for call in output.call_args_list
+                   if call.args and str(call.args[0]).startswith('[LISTEN]')]
+        self.assertEqual(len(waiting), 1)
+        self.assertIn('no_accepted_speech=1', waiting[0])
+
+    def test_next_recognition_continues_while_first_translation_waits(self):
+        entered = threading.Event()
+        release = threading.Event()
+        order = []
+
+        @contextmanager
+        def scripted(mic, audio_q, pause, step):
+            for i in range(3):
+                audio_q.put_nowait(AudioChunk(0, i * SAMPLE_RATE, np.ones(SAMPLE_RATE), float(i)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        def recognize(*args, **kwargs):
+            if not order:
+                order.append('first')
+                return 'first', 'en'
+            self.assertTrue(entered.wait(1))
+            order.append('second')
+            release.set()
+            return 'second', 'en'
+
+        def translate(text, **kwargs):
+            if text == 'first':
+                entered.set()
+                release.wait(1)
+                order.append('returned')
+            return 'TL ' + text
+
+        try:
+            overlay = self.run_pipeline(recognize, translate, stop_after=2,
+                                        recording_factory=scripted)
+        finally:
+            release.set()
+        self.assertEqual(order, ['first', 'second', 'returned'])
+        self.assertEqual([c.args[0] for c in overlay.pending.call_args_list],
+                         [c.args[0] for c in overlay.translated.call_args_list])
+        self.assertEqual([c.args[2] for c in overlay.translated.call_args_list],
+                         ['TL first', 'TL second'])
+
+    def test_stalled_translation_keeps_source_and_allows_next_recognition(self):
+        release = threading.Event()
+        finished = threading.Event()
+        def blocked(*args, **kwargs):
+            release.wait(2)
+            finished.set()
+            return 'late translation'
+        transcribe = Mock(side_effect=[('first sentence', 'en'), ('next sentence', 'en')])
+        @contextmanager
+        def scripted(mic, audio_q, pause, step):
+            for i in range(3):
+                audio_q.put_nowait(AudioChunk(0, i * SAMPLE_RATE, np.ones(SAMPLE_RATE), float(i)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        translate = Mock(side_effect=blocked)
+        try:
+            overlay = self.run_pipeline(transcribe, translate, stop_after=2,
+                recording_factory=scripted, configure=lambda s: setattr(s.translation, 'timeout_seconds', 0.1))
+            self.assertEqual(transcribe.call_count, 2)
+            translate.assert_called_once()
+            self.assertEqual([call.args for call in overlay.completed.call_args_list], [
+                ('first sentence', '[翻譯暫時不可用]'),
+                ('next sentence', '[翻譯暫時不可用]')])
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(1))
+        self.assertEqual(overlay.completed.call_count, 2)
 
     def test_pause_resume_during_stt_discards_result(self):
         pause = PauseState()
@@ -128,7 +290,7 @@ class PipelineTests(unittest.TestCase):
         overlay = self.run_pipeline(transcribe, translate, pause=pause)
         self.assertEqual(len(calls), 2)
         translate.assert_called_once()
-        overlay.push.assert_called_once_with('fresh sentence', 'translation')
+        overlay.completed.assert_called_once_with('fresh sentence', 'translation')
 
     def test_pause_resume_during_translation_discards_result(self):
         pause = PauseState()
@@ -153,8 +315,8 @@ class PipelineTests(unittest.TestCase):
         overlay = self.run_pipeline(transcribe, translate, pause=pause, stop_after=2)
         self.assertEqual(len(calls), 3)
         self.assertEqual(transcribe.call_args.kwargs['prev_text'], '')
-        self.assertEqual(overlay.push.call_count, 2)
-        for call in overlay.push.call_args_list:
+        self.assertEqual(overlay.completed.call_count, 2)
+        for call in overlay.completed.call_args_list:
             self.assertEqual(call.args, ('previous sentence', 'fresh translation'))
 
     def test_pipeline_exception_cleans_reader_before_next_run(self):
@@ -162,7 +324,7 @@ class PipelineTests(unittest.TestCase):
             self.run_pipeline(Mock(side_effect=RuntimeError('STT failed')), Mock())
         overlay = self.run_pipeline(lambda *args, **kwargs: ('fresh sentence', 'en'),
                                     lambda *args, **kwargs: 'translation')
-        overlay.push.assert_called_once()
+        overlay.completed.assert_called_once()
 
     def test_invalid_config_stops_before_ui_or_pipeline(self):
         with patch.object(app, 'load_settings', side_effect=SettingsError('audio.step_seconds: invalid')), \
@@ -195,9 +357,9 @@ class PipelineTests(unittest.TestCase):
             return '' if len(calls) == 1 else 'fresh translation'
 
         overlay = self.run_pipeline(transcribe, translate, stop_after=2)
-        self.assertEqual(overlay.push.call_args_list[0].args,
+        self.assertEqual(overlay.completed.call_args_list[0].args,
                          ('failed source', '[翻譯暫時不可用]'))
-        self.assertEqual(overlay.push.call_args_list[1].args,
+        self.assertEqual(overlay.completed.call_args_list[1].args,
                          ('fresh source', 'fresh translation'))
 
     def test_rejected_low_quality_speech_never_reaches_translation(self):
@@ -208,7 +370,93 @@ class PipelineTests(unittest.TestCase):
         translate = Mock(return_value='translation')
         overlay = self.run_pipeline(transcribe, translate)
         translate.assert_called_once()
-        overlay.push.assert_called_once_with('real sentence', 'translation')
+        overlay.completed.assert_called_once_with('real sentence', 'translation')
+
+    def test_silent_segment_never_reaches_translation_but_real_same_phrase_does(self):
+        @contextmanager
+        def scripted_recording(mic, audio_q, pause, step):
+            for index, volume in enumerate((0.02, 0, 0.02, 0) if stabilize else (0.02, 0, 0.02)):
+                audio_q.put_nowait(AudioChunk(0, index * SAMPLE_RATE,
+                    np.full(SAMPLE_RATE, volume, dtype=np.float32), float(index)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        for stabilize in (False, True):
+            for text in ('ご視聴ありがとうございました', 'お疲れ様でした'):
+                with self.subTest(stabilize=stabilize, text=text):
+                    phrase = Transcription((SpeechSegment(text, 1.2, 1.8, -0.1, 0.01, 1),),
+                                           'ja', 0.99, 0.6)
+                    transcribe = Mock(side_effect=[phrase, phrase, Transcription((), 'ja', 0.99, 0)])
+                    translate = Mock(return_value='translation')
+                    overlay = self.run_pipeline(transcribe, translate,
+                        configure=lambda s: setattr(s.stt, 'stabilize_captions', stabilize),
+                        recording_factory=scripted_recording)
+                    translate.assert_called_once()
+                    self.assertEqual(transcribe.call_count, 3 if stabilize else 2)
+                    if stabilize:
+                        overlay.translated.assert_called_once()
+                        self.assertEqual(overlay.translated.call_args.args[1], text)
+                    else:
+                        overlay.completed.assert_called_once_with(text, 'translation')
+
+    def test_reported_sparse_hallucination_never_reaches_overlay_or_context(self):
+        for stabilize in (False, True):
+            with self.subTest(stabilize=stabilize):
+                false_segment = SpeechSegment('ご視聴ありがとうございました', 0, 1, -0.55, 0.74, 1)
+                real_segment = SpeechSegment('本当の発言です', 0, 1, -0.56, 0.64, 1)
+                transcribe = Mock(side_effect=[
+                    Transcription((false_segment,), 'ja', 0.99, 0.52),
+                    Transcription((false_segment,), 'ja', 0.99, 0.34),
+                    Transcription((real_segment,), 'ja', 0.99, 1.68),
+                    Transcription((), 'ja', 0.99, 0),
+                ])
+                translate = Mock(return_value='translation')
+                overlay = self.run_pipeline(transcribe, translate,
+                    configure=lambda s: setattr(s.stt, 'stabilize_captions', stabilize))
+                translate.assert_called_once()
+                self.assertEqual(translate.call_args.args[0], '本当の発言です')
+                self.assertEqual(translate.call_args.kwargs['context_source'], '')
+                if stabilize:
+                    overlay.translated.assert_called_once()
+                    self.assertEqual(overlay.translated.call_args.args[1], '本当の発言です')
+                else:
+                    overlay.completed.assert_called_once_with('本当の発言です', 'translation')
+
+    def test_sparse_hallucination_below_no_speech_threshold_is_not_silence_finalized(self):
+        # Console rounded this score to 0.60; it still passes the strict >0.6 gate.
+        false_segment = SpeechSegment('ご視聴ありがとうございました', 0, 1, -0.67, 0.5996, 1)
+        real_segment = SpeechSegment('本当の発言です', 0, 1, -0.2, 0.1, 1)
+        transcribe = Mock(side_effect=[
+            Transcription((false_segment,), 'ja', 0.99, 0.52),
+            Transcription((), 'ja', 0.99, 0),
+            Transcription((real_segment,), 'ja', 0.99, 1.68),
+            Transcription((), 'ja', 0.99, 0),
+        ])
+        translate = Mock(return_value='translation')
+        overlay = self.run_pipeline(transcribe, translate,
+            configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
+        translate.assert_called_once()
+        self.assertEqual(translate.call_args.args[0], '本当の発言です')
+        self.assertEqual(translate.call_args.kwargs['context_source'], '')
+        overlay.translated.assert_called_once()
+        self.assertEqual(overlay.translated.call_args.args[1], '本当の発言です')
+
+    def test_real_recorded_later_rejection_cannot_finalize_previous_false_candidate(self):
+        phrase = SpeechSegment('ご視聴ありがとうございました', 0.05, 1.03,
+                               -0.57421875, 0.92822265625, 0.857142857)
+        good = SpeechSegment('本当の発言です', 0, 1, -0.2, 0.1, 1)
+        transcribe = Mock(side_effect=[
+            Transcription((phrase,), 'ja', 0.99, 0.704),  # ratio .352: passes
+            Transcription((phrase,), 'ja', 0.99, 0.704),  # ratio .235: rejected
+            Transcription((good,), 'ja', 0.99, 1.68),
+            Transcription((), 'ja', 0.99, 0),
+        ])
+        translate = Mock(return_value='translation')
+        overlay = self.run_pipeline(transcribe, translate,
+            configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
+        translate.assert_called_once()
+        self.assertEqual(translate.call_args.args[0], '本当の発言です')
+        self.assertEqual(translate.call_args.kwargs['context_source'], '')
+        overlay.translated.assert_called_once()
 
     def test_gap_requires_fresh_full_window_and_clears_context(self):
         @contextmanager
@@ -247,6 +495,8 @@ class PipelineTests(unittest.TestCase):
             records = [json.loads(line) for line in paths[0].read_text(encoding='utf-8').splitlines()]
             self.assertEqual(records[0]['status'], 'accepted')
             self.assertEqual(records[0]['segments'][0]['avg_logprob'], -0.1)
+            self.assertGreaterEqual(records[1]['queue_ms'], 0)
+            self.assertEqual(records[1]['totals']['final'], 1)
             self.assertEqual(records[1]['backend'], 'fake')
             self.assertEqual(records[1]['translated_text'], 'translation')
 
@@ -284,7 +534,7 @@ class PipelineTests(unittest.TestCase):
         overlay = self.run_pipeline(transcribe, translate, stop_after=2,
                                     configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
         self.assertEqual(lengths, [2, 3, 4])
-        first, second = overlay.upsert.call_args_list
+        first, second = overlay.translated.call_args_list
         self.assertEqual(first.args[0], second.args[0])
         self.assertEqual(first.args[1], 'I cannot attend')
         self.assertEqual(second.args[1], 'I cannot attend tomorrow')
@@ -300,8 +550,8 @@ class PipelineTests(unittest.TestCase):
         overlay = self.run_pipeline(lambda *args, **kwargs: ('unchanged sentence', 'en'),
                                     translate, stop_after=2, configure=configure)
         translate.assert_called_once()
-        self.assertEqual(overlay.upsert.call_args_list[0].args,
-                         overlay.upsert.call_args_list[1].args)
+        self.assertEqual(overlay.translated.call_args_list[0].args,
+                         overlay.translated.call_args_list[1].args)
 
     def test_only_final_caption_becomes_context_for_next_utterance(self):
         def configure(settings):
@@ -325,7 +575,7 @@ class PipelineTests(unittest.TestCase):
         overlay = self.run_pipeline(lambda *args, **kwargs: next(responses), translate,
                                     stop_after=3, configure=configure)
         self.assertEqual(calls, ['', '', 'completed sentence'])
-        self.assertEqual(overlay.upsert.call_args_list[-1].args[1], 'new sentence')
+        self.assertEqual(overlay.translated.call_args_list[-1].args[1], 'new sentence')
 
     def test_pause_discards_unpublished_stabilization_buffer(self):
         pause = PauseState()
@@ -343,16 +593,16 @@ class PipelineTests(unittest.TestCase):
                                     pause=pause,
                                     configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
         self.assertEqual(count, 4)
-        overlay.upsert.assert_called_once()
-        self.assertEqual(overlay.upsert.call_args.args[1], 'new speech')
+        overlay.translated.assert_called_once()
+        self.assertEqual(overlay.translated.call_args.args[1], 'new speech')
 
     def test_no_speech_window_finalizes_pending_caption(self):
         responses = iter([('complete sentence', 'en'), Transcription((), 'en', 0.99, 0)])
         translate = Mock(return_value='translation')
         overlay = self.run_pipeline(lambda *args, **kwargs: next(responses), translate,
                                     configure=lambda s: setattr(s.stt, 'stabilize_captions', True))
-        overlay.upsert.assert_called_once()
-        self.assertEqual(overlay.upsert.call_args.args[1], 'complete sentence')
+        overlay.translated.assert_called_once()
+        self.assertEqual(overlay.translated.call_args.args[1], 'complete sentence')
         translate.assert_called_once()
 
     def test_live_word_alignment_is_preserved_from_whisper(self):
@@ -364,7 +614,17 @@ class PipelineTests(unittest.TestCase):
             types.SimpleNamespace(language='en', language_probability=0.99, duration_after_vad=1.3))
         result = app._transcribe(model, np.ones(SAMPLE_RATE * 2), word_timestamps=True)
         self.assertTrue(model.transcribe.call_args.kwargs['word_timestamps'])
+        self.assertEqual(model.transcribe.call_args.kwargs['hallucination_silence_threshold'], 1.0)
         self.assertEqual(result.segments[0].words, (SpeechWord(' speech', 0.2, 1.3, 0.95),))
+
+    def test_whisper_silence_heuristic_requires_word_timings_and_can_be_disabled(self):
+        model = Mock()
+        for timings, seconds in ((False, 1.0), (True, 0)):
+            model.transcribe.return_value = (iter(()), types.SimpleNamespace(
+                language='ja', language_probability=0.99, duration_after_vad=0))
+            app._transcribe(model, np.ones(SAMPLE_RATE), word_timestamps=timings,
+                            hallucination_silence_seconds=seconds)
+            self.assertIsNone(model.transcribe.call_args.kwargs['hallucination_silence_threshold'])
 
 
 if __name__ == '__main__':

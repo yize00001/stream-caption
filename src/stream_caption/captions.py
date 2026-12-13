@@ -44,6 +44,8 @@ class CaptionAssembler:
         self._sealed_until = 0.0
         self._pending = None
         self._sealed_pieces = deque(maxlen=32)
+        self.discarded_unconfirmed = 0
+        self.discarded_rejected = 0
 
     @property
     def pending(self):
@@ -66,6 +68,31 @@ class CaptionAssembler:
             >= 0.5 * min(piece.end - piece.start, old.end - old.start)
             for old in self._sealed_pieces
         )
+
+    def reject_unpublished(self, segments, window_start_sample):
+        """Invalidate an unpublished candidate explicitly rejected on the same audio.
+
+        An empty transcription is not contradictory evidence. Different words or
+        non-overlapping audio must not erase a genuine short utterance either.
+        """
+        if not self.pending or self._pending['published_text'] is not None:
+            return False
+        offset = window_start_sample / SAMPLE_RATE
+        def key(text):
+            return re.sub(r'\s+', '', text).strip('。.!?！？').casefold()
+        for piece in self._pending['pieces']:
+            if not any(
+                key(piece.text) == key(segment.text)
+                and min(piece.end, offset + segment.end) - max(piece.start, offset + segment.start)
+                >= 0.5 * min(piece.end - piece.start, segment.end - segment.start)
+                and segment.end > segment.start
+                for segment in segments
+            ):
+                return False
+        self._sealed_until = max(self._sealed_until, self._pending['pieces'][-1].end)
+        self._pending = None
+        self.discarded_rejected += 1
+        return True
 
     def _pieces(self, segments, offset, language):
         pieces = []
@@ -92,6 +119,8 @@ class CaptionAssembler:
         length = len(text)
         if not text:
             return []
+        if pending['requires_confirmation'] and pending['passes'] < max(2, self.stability_passes):
+            return []
         if not final and (pending['passes'] < self.stability_passes
                           or length < self.min_text_length):
             return []
@@ -108,6 +137,9 @@ class CaptionAssembler:
         if not self.pending:
             return []
         updates = self._emit(True, reason)
+        if (not updates and self._pending['requires_confirmation']
+                and self._pending['passes'] < max(2, self.stability_passes)):
+            self.discarded_unconfirmed += 1
         self._sealed_until = max(self._sealed_until, self._pending['pieces'][-1].end)
         if updates:
             self._sealed_pieces.extend(self._pending['pieces'])
@@ -120,7 +152,8 @@ class CaptionAssembler:
             return self._seal('silence')
         return []
 
-    def observe(self, segments, window_start_sample, window_end_sample, language):
+    def observe(self, segments, window_start_sample, window_end_sample, language,
+                *, requires_confirmation=False):
         start, end = window_start_sample / SAMPLE_RATE, window_end_sample / SAMPLE_RATE
         updates = []
         if self.pending and language != self._pending['language']:
@@ -146,6 +179,7 @@ class CaptionAssembler:
                 self._counter += 1
                 self._pending = {'id': f'{self._prefix}:{self._counter}', 'pieces': group,
                                  'language': language, 'passes': 1, 'observed_end': end,
+                                 'requires_confirmation': requires_confirmation,
                                  'published_text': None, 'revision': 0}
             else:
                 if end > self._pending['observed_end']:
@@ -154,6 +188,7 @@ class CaptionAssembler:
                 # the whole hypothesis; no fuzzy text deletion or phrase substitution.
                 self._pending['pieces'] = group
                 self._pending['observed_end'] = end
+                self._pending['requires_confirmation'] = requires_confirmation
 
             if index < len(groups) - 1:
                 updates.extend(self._seal('speech_gap'))
