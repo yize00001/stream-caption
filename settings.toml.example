@@ -42,7 +42,7 @@ caption_stability_passes = 2 # Draft observations; sparse candidates need at lea
 # ]
 
 [translation]
-timeout_seconds = 4.0   # Total caller wait; late results ignored, one unfinished request at most
+timeout_seconds = 4.0   # Provider wait limit; queued captions expire separately after twice this value
 source_lang = "auto"    # "auto" or: ja en ko zh fr de
 target_lang = "zh-TW"   # zh-TW zh-CN en ja ko fr de
 context_max_sentences = 3

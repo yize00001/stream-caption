@@ -11,6 +11,7 @@ from pathlib import Path
 
 from stream_caption.settings import OverlaySettings
 
+PENDING_TEXT = "[翻譯中]"
 _STATE_PATH = Path(__file__).parent.parent.parent / "window-state.json"
 
 
@@ -33,7 +34,7 @@ def _save_state(x: int, y: int, w: int, h: int) -> None:
 class SubtitleOverlay:
     def __init__(self, s: OverlaySettings | None = None):
         self._s = s or OverlaySettings()
-        self._queue: queue.Queue[tuple[str | None, str, str, bool]] = queue.Queue()
+        self._queue: queue.Queue[tuple[str | None, str, str, bool] | None] = queue.Queue()
         self._pairs: list[tuple[str, str]] = []
         self._caption_indexes: dict[str, int] = {}
         self._draft_indexes: set[int] = set()
@@ -52,6 +53,10 @@ class SubtitleOverlay:
     def upsert(self, caption_id: str, source: str, translated: str, *, final: bool = True):
         """Revisions replace the existing caption instead of appending history."""
         self._queue.put((caption_id, source, translated, final))
+
+    def cancel_pending(self):
+        """Clear in-progress labels on the UI thread after a pause or restart."""
+        self._queue.put(None)
 
     def toggle(self):
         """Toggle overlay on/off. Safe to call from any thread."""
@@ -210,7 +215,15 @@ class SubtitleOverlay:
             updated = False
             try:
                 while True:
-                    caption_id, ja, zh, final = self._queue.get_nowait()
+                    item = self._queue.get_nowait()
+                    if item is None:
+                        for index, (source, target) in enumerate(self._pairs):
+                            if target == PENDING_TEXT:
+                                self._pairs[index] = (source, "[翻譯已取消]")
+                                self._draft_indexes.discard(index)
+                                updated = True
+                        continue
+                    caption_id, ja, zh, final = item
                     if caption_id is not None and caption_id in self._caption_indexes:
                         index = self._caption_indexes[caption_id]
                         self._pairs[index] = (ja, zh)

@@ -1,8 +1,12 @@
 import threading
+import time
+from queue import Queue
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from stream_caption.translation_tasks import TranslationRunner
+from stream_caption.translation_tasks import TranslationRunner, TranslationQueue, TranslationJob
+from stream_caption.captions import CaptionUpdate
 
 
 class TranslationRunnerTests(unittest.TestCase):
@@ -60,3 +64,77 @@ class TranslationRunnerTests(unittest.TestCase):
         self.assertEqual(result.errors, ('RuntimeError',))
         self.assertEqual(runner.run(lambda: 'recovered', timeout_seconds=1,
             is_obsolete=lambda: False), 'recovered')
+
+
+class TranslationQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.outputs = Queue()
+        self.called = []
+        self.sources = []
+
+        def translate(text):
+            self.called.append(text)
+            if text == 'blocked':
+                self.entered.set()
+                self.release.wait(3)
+            return SimpleNamespace(text='TL ' + text, status='ok')
+
+        def deliver(job, result, started, reused):
+            self.outputs.put((job.update.caption_id, result.status, result.text))
+
+        self.queue = TranslationQueue(TranslationRunner(), translate, lambda j: {}, deliver,
+                                      lambda j: True, timeout=2, capacity=3)
+        self.addCleanup(self.queue.close)
+        self.addCleanup(self.release.set)
+        self.submit('a', 'blocked', False)
+        self.assertTrue(self.entered.wait(1))
+
+    def submit(self, cid, text, final=True, revision=1):
+        update = CaptionUpdate(cid, text, 'ja', final, revision, 'test')
+        job = TranslationJob(update, 0, 0, 1, 1, '', 0, time.monotonic())
+        self.queue.submit(job, lambda: self.sources.append(text))
+
+    def take(self):
+        return self.outputs.get(timeout=1)
+
+    def test_finals_pass_drafts_and_multiple_finals_recover_in_order(self):
+        self.submit('b', 'draft', False)
+        self.submit('c', 'one')
+        self.submit('d', 'two')
+        self.assertEqual(self.sources, ['blocked', 'draft', 'one', 'two'])
+        self.release.set()
+        self.assertEqual([self.take()[0] for _ in range(4)], ['a', 'c', 'd', 'b'])
+
+    def test_superseded_inflight_and_queued_text_cannot_overwrite_final(self):
+        self.submit('a', 'revision', False, 2)
+        self.submit('a', 'final', True, 3)
+        self.release.set()
+        self.assertEqual(self.take(), ('a', 'ok', 'TL final'))
+        self.assertEqual(self.called, ['blocked', 'final'])
+
+    def test_matching_final_reuses_active_request(self):
+        self.submit('a', 'blocked', True, 2)
+        self.release.set()
+        self.assertEqual(self.take(), ('a', 'ok', 'TL blocked'))
+        self.assertEqual(self.called, ['blocked'])
+
+    def test_overflow_drops_draft_before_oldest_final(self):
+        self.submit('b', 'one')
+        self.submit('c', 'draft', False)
+        self.submit('d', 'two')
+        self.submit('e', 'three')
+        self.assertEqual(self.take(), ('c', 'overflow', ''))
+        self.submit('f', 'four')
+        self.assertEqual(self.take(), ('b', 'overflow', ''))
+        self.release.set()
+        self.assertEqual([self.take()[0] for _ in range(4)], ['a', 'd', 'e', 'f'])
+
+    def test_reset_disposes_pending_and_late_request(self):
+        self.submit('b', 'pending')
+        self.queue.reset(lambda: None)
+        self.submit('c', 'fresh')
+        self.release.set()
+        self.assertEqual(self.take(), ('c', 'ok', 'TL fresh'))
+        self.assertEqual(self.called, ['blocked', 'fresh'])

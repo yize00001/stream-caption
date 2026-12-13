@@ -14,6 +14,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
@@ -51,12 +52,12 @@ import pystray
 
 from stream_caption.settings import SettingsError, load_settings
 from stream_caption.audio import SAMPLE_RATE, PauseState, drain_audio, recording
-from stream_caption.overlay import SubtitleOverlay
+from stream_caption.overlay import PENDING_TEXT, SubtitleOverlay
 from stream_caption.quality import (
     SpeechSegment, SpeechWord, Transcription, SegmentHistory, TranslationContext, sanitize_diagnostic,
 )
 from stream_caption.captions import CaptionAssembler, CaptionUpdate
-from stream_caption.translation_tasks import translation_runner
+from stream_caption.translation_tasks import TranslationJob, TranslationQueue, translation_runner
 
 def _is_model_cached(model_name: str) -> bool:
     safe = model_name.replace("/", "--")
@@ -184,8 +185,13 @@ def _transcribe(
     )
 
 
+_diagnostic_lock = threading.Lock()
+
+
 def _diagnose(file, **record):
-    if file is not None:
+    if file is None:
+        return
+    with _diagnostic_lock:
         file.write(json.dumps(sanitize_diagnostic({"time": datetime.now().isoformat(), **record}),
                               ensure_ascii=False, allow_nan=False) + "\n")
         file.flush()
@@ -272,39 +278,61 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 stability_passes=settings.stt.caption_stability_passes,
                 min_text_length=audio_cfg.min_text_length,
             )
-            caption_cache = {}
             first_caption_shown = False
             waiting_counts = Counter()
             last_caption_end = 0
-            pending_recovery = None
+            totals = Counter()
 
-            def poll_recovery():
-                nonlocal pending_recovery
-                if pending_recovery is None:
-                    return
-                update, options, deadline, future = pending_recovery
-                if time.monotonic() >= deadline or stop_evt.is_set() or not pause_evt.accepts(generation):
-                    pending_recovery = None
-                    return
-                if future is None:
-                    future = translation_runner.try_start(translate_detailed, **options)
-                    pending_recovery = update, options, deadline, future
-                if future is None or not future.done():
-                    return
-                pending_recovery = None
-                result = future.result()
-                if stop_evt.is_set() or not pause_evt.accepts(generation):
-                    return
-                _diagnose(diagnostics_file, event="translation_recovery", status=result.status,
+            def valid(job):
+                return not stop_evt.is_set() and pause_evt.accepts(job.generation)
+
+            def options(job):
+                language = job.update.language
+                source, target = context.get(language, job.captured_at)
+                return dict(source_lang=language, target_lang=tgt,
+                            context_source=source, context_target=target,
+                            model_type=settings.translation.model_type,
+                            glossary_id=settings.translation.glossary_id,
+                            topic_context=settings.translation.topic_context)
+
+            def deliver(job, translation, started, reused):
+                update = job.update
+                now = time.monotonic()
+                queue_ms = max(0, (started or now) - job.submitted) * 1000
+                tl_ms = (now - started) * 1000 if started else 0
+                if update.final:
+                    totals['final'] += 1
+                    if translation.text:
+                        context.add(update.text, translation.text, update.language, job.captured_at)
+                    else:
+                        totals['missing'] += 1
+                totals[translation.status] += 1
+                _diagnose(diagnostics_file, event="translation", status=translation.status,
+                          source_text=update.text, translated_text=translation.text,
+                          source_lang=update.language, target_lang=tgt,
+                          window_start_sample=job.window_start, window_end_sample=job.window_end,
                           caption_id=update.caption_id, revision=update.revision,
-                          source_text=update.text, translated_text=result.text, backend=result.backend)
-                if result.text:
-                    overlay.upsert(update.caption_id, update.text, result.text, final=True)
-                    message = f"[TL recovered][{result.backend}][caption {update.caption_id}] {result.text}"
-                    print(message)
-                    if log_file:
-                        log_file.write(message + '\n')
-                        log_file.flush()
+                          final=update.final, caption_reason=update.reason, cache_reused=reused,
+                          backend=translation.backend, errors=translation.errors,
+                          stt_ms=job.stt_ms, translation_ms=tl_ms, queue_ms=queue_ms,
+                          latest_chunk_age_ms=(now - job.captured_at) * 1000, totals=dict(totals))
+                if not valid(job):
+                    return
+                target = translation.text or "[翻譯暫時不可用]"
+                overlay.upsert(update.caption_id, update.text, target, final=update.final)
+                line = (f"[TL {tl_ms:.0f}ms queue={queue_ms:.0f}ms][{translation.backend}]"
+                        f"[{translation.status}][caption {update.caption_id}] {target}")
+                print(line)
+                if log_file:
+                    log_file.write(f"{job.source_line}\n{line}\n\n")
+                    log_file.flush()
+                if update.final and (not translation.text or totals['final'] % 20 == 0):
+                    print(f"[TL stats] final={totals['final']} missing={totals['missing']}")
+
+            translations = TranslationQueue(translation_runner, translate_detailed, options,
+                                            deliver, valid, settings.translation.timeout_seconds)
+            resources.callback(overlay.cancel_pending)
+            resources.callback(translations.close)
 
             def report_waiting(reason, amplitude):
                 waiting_counts[reason] += 1
@@ -326,69 +354,18 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                               reason="unconfirmed_sparse_audio", count=count)
 
             def publish(updates, chunk, window_start, stt_ms):
-                nonlocal prev_src, first_caption_shown, last_caption_end, pending_recovery
+                nonlocal prev_src, first_caption_shown, last_caption_end
                 for update in updates:
                     if stop_evt.is_set() or not pause_evt.accepts(generation):
                         return
-                    context_source, context_target = context.get(update.language, chunk.captured_at)
-                    cached = caption_cache.get(update.caption_id) if update.caption_id else None
-                    reused = cached is not None and cached[0] == update.text
-                    revision_label = (f"[caption {update.caption_id} rev={update.revision} final={update.final}]"
-                                      if update.caption_id else "")
-                    source_line = f"[STT {stt_ms:.0f}ms][{update.language}]{revision_label} {update.text}"
-                    print(source_line)
-                    t1 = time.perf_counter()
-                    options = dict(
-                        args=(update.text,), source_lang=update.language, target_lang=tgt,
-                        context_source=context_source, context_target=context_target,
-                        model_type=settings.translation.model_type,
-                        glossary_id=settings.translation.glossary_id,
-                        topic_context=settings.translation.topic_context,
-                    )
-                    translation = cached[1] if reused else translation_runner.run(
-                        translate_detailed, timeout_seconds=settings.translation.timeout_seconds,
-                        is_obsolete=lambda: stop_evt.is_set() or not pause_evt.accepts(generation),
-                        **options,
-                    )
-                    tl_ms = (time.perf_counter() - t1) * 1000
-                    obsolete = stop_evt.is_set() or not pause_evt.accepts(generation)
-                    _diagnose(diagnostics_file, event="translation",
-                              status="obsolete" if obsolete else translation.status,
-                              source_text=update.text, translated_text=translation.text,
-                              source_lang=update.language, target_lang=tgt,
-                              window_start_sample=window_start, window_end_sample=chunk.end_sample,
-                              caption_id=update.caption_id, revision=update.revision,
-                              final=update.final, caption_reason=update.reason, cache_reused=reused,
-                              backend=translation.backend, errors=translation.errors,
-                              stt_ms=stt_ms, translation_ms=tl_ms,
-                              latest_chunk_age_ms=(time.monotonic() - chunk.captured_at) * 1000)
-                    if obsolete:
-                        return
-                    if (translation.status == 'busy' and update.final and update.caption_id
-                            and pending_recovery is None):
-                        # Busy means this text was never submitted. Retry once after the slot frees.
-                        pending_recovery = (update, options,
-                                            time.monotonic() + 2 * settings.translation.timeout_seconds, None)
-                    if translation.status in ('timeout', 'busy', 'error'):
-                        print(f"[WARN] Translation {translation.status}; keeping source caption")
+                    label = f"[caption {update.caption_id} rev={update.revision} final={update.final}]"
+                    line = f"[STT {stt_ms:.0f}ms][{update.language}]{label} {update.text}"
+                    print(line)
+                    job = TranslationJob(update, chunk.captured_at, window_start, chunk.end_sample,
+                                         stt_ms, line, generation, time.monotonic())
+                    translations.submit(job, lambda u=update: overlay.upsert(
+                        u.caption_id, u.text, PENDING_TEXT, final=u.final))
                     prev_src = update.text
-                    if update.caption_id and translation.text:
-                        caption_cache[update.caption_id] = (update.text, translation)
-                    if update.final:
-                        if translation.text:
-                            context.add(update.text, translation.text, update.language, chunk.captured_at)
-                        caption_cache.pop(update.caption_id, None)
-                    tgt_text = translation.text or "[翻譯暫時不可用]"
-                    target_line = f"[TL  {tl_ms:.0f}ms][{translation.backend}] {tgt_text}"
-                    line = source_line + '\n' + target_line + '\n'
-                    print(target_line + '\n')
-                    if log_file:
-                        log_file.write(line + "\n")
-                        log_file.flush()
-                    if update.caption_id:
-                        overlay.upsert(update.caption_id, update.text, tgt_text, final=update.final)
-                    else:
-                        overlay.push(update.text, tgt_text)
                     first_caption_shown = True
                     last_caption_end = chunk.end_sample
 
@@ -398,6 +375,8 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     audio_chunks.popleft()
 
             while not stop_evt.is_set():
+                if not translations.worker.is_alive():
+                    raise RuntimeError("Translation dispatcher stopped")
                 if not rec_thread.is_alive():
                     raise RuntimeError("Audio record thread died, triggering watchdog restart")
 
@@ -407,33 +386,31 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     audio_chunks.clear()
                     drain_audio(audio_q)
                     prev_src = ""
-                    context.clear()
+                    translations.reset(context.clear)
+                    overlay.cancel_pending()
                     history.clear()
                     assembler.clear()
-                    caption_cache.clear()
-                    pending_recovery = None
                     last_audio_end = None
                 if paused:
                     stop_evt.wait(0.1)
                     continue
-
-                poll_recovery()
 
                 try:
                     chunk = audio_q.get(timeout=0.2)
                 except queue.Empty:
                     continue
 
+                if stop_evt.is_set():
+                    break
                 if chunk.generation != generation or not pause_evt.accepts(generation):
                     continue
                 if last_audio_end is not None and chunk.start_sample != last_audio_end:
                     gap_seconds = (chunk.start_sample - last_audio_end) / sample_rate
                     print(f"[WARN] Audio gap {gap_seconds:.1f}s; resetting pending captions")
                     audio_chunks.clear()
-                    context.clear()
+                    translations.reset(context.clear, mark_missing=True)
                     history.clear()
                     assembler.clear()
-                    caption_cache.clear()
                     prev_src = ""
                     _diagnose(diagnostics_file, event="audio_gap",
                               previous_end=last_audio_end, next_start=chunk.start_sample)
@@ -535,10 +512,9 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 if status == "slow_stt":
                     audio_chunks.clear()
                     drain_audio(audio_q)
-                    context.clear()
+                    translations.reset(context.clear, mark_missing=True)
                     history.clear()
                     assembler.clear()
-                    caption_cache.clear()
                     prev_src = ""
                     last_audio_end = None
                     print(f"[WARN] STT took {stt_ms:.0f}ms, flushed stale audio buffer")
@@ -563,7 +539,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     trim_sealed_audio()
                 elif status == "accepted":
                     effective_src = transcription.language if src == "auto" else src
-                    publish([CaptionUpdate(None, src_text, effective_src, True, 1, "legacy")],
+                    publish([CaptionUpdate(uuid.uuid4().hex, src_text, effective_src, True, 1, "legacy")],
                             chunk, window_start, stt_ms)
                     if not stop_evt.is_set() and pause_evt.accepts(generation):
                         history.commit(fresh, window_start)

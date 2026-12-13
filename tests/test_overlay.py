@@ -130,6 +130,17 @@ class OverlayTests(unittest.TestCase):
         self.assertFalse(self.overlay._draft_indexes)
         text.insert.assert_any_call('end', 'final speech\n', 'ja')
 
+    def test_pause_cancels_only_pending_rows_before_resume(self):
+        self.start_overlay()
+        self.overlay.upsert('a', 'first', 'done')
+        self.overlay.upsert('b', 'second', '[翻譯中]', final=False)
+        self.overlay.cancel_pending()
+        self.overlay.upsert('c', 'third', '[翻譯中]')
+        self.fire(100)
+        self.assertEqual(self.overlay._pairs, [
+            ('first', 'done'), ('second', '[翻譯已取消]'), ('third', '[翻譯中]')])
+        self.assertFalse(self.overlay._draft_indexes)
+
 
 if __name__ == '__main__':
     unittest.main()
