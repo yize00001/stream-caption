@@ -26,6 +26,7 @@ device = ""                # Speaker name substring to match, empty = system def
 model = "auto"           # auto (recommended) / large-v3 (~3GB) / medium (~1.5GB) / small (~500MB)
                          # auto: picks large-v3 if ≥4GB VRAM, medium if 2-3GB, small otherwise
 beam_size = 5            # STT accuracy vs speed: 1=fastest, 5=most accurate (default)
+adaptive_catch_up = true # Limit decoding work when two or more audio chunks are waiting
 use_previous_text = false # Avoid prompting Whisper with the previous caption
 quality_filter = true    # Conservative joint checks; scores are not accuracy percentages
 min_avg_logprob = -1.0

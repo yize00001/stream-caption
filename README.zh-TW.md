@@ -167,6 +167,10 @@ target_lang = "en"
 
 日文、中文、韓文會略過同一時間的相同片段。重播片段需有時間證據。整段吻合前句結尾時至少五字且結束時間差不超過 0.2 秒。只重播前綴時，有標點至少五字，無標點至少七字、三個對齊項目且邊界誤差不超過 0.1 秒。證據不足時保留完整片段，仍可能重複。選用診斷的 caption_assembly 會累計確認停頓 confirmed_gaps、裁去重播前綴 trimmed_replays 和低語音比例衝突 sparse_conflicts。這些數字只表示規則觸發次數。
 
+音訊中斷時只取消尚未翻完的草稿。已排隊或翻譯中的定稿保留原有期限與字幕 ID，完成後填回原行。後續語音使用獨立上下文。手動暫停仍會取消未完成工作。
+
+音訊佇列最多存放三個視窗（預設 12 秒），不需等滿才開始辨識。`[stt] adaptive_catch_up = true` 時，若還有至少兩塊音訊排隊，暫時將 beam_size 上限降至 2 並停用溫度回退重試。這可能影響積壓時的辨識準確度，設為 false 可維持正常解碼。診斷增加 queued_chunks、queue_capacity、capture_age_ms、catch_up 和 effective_beam_size。缺口事件增加 retained_finals、cancelled_drafts 和 gap_seconds。
+
 辨識超過 5 秒仍套用品質檢查並處理排隊音訊。JSONL 的 slow_stt 布林值標記慢辨識，status 保留實際結果。持續落後仍可能增加延遲，佇列滿時會丟棄最舊音訊。高無語音機率且中日文字詞時間異常壓縮時，品質過濾會標記 compressed_word_and_no_speech。離線重播採預設參數，會使用紀錄內的音量與語音比例。--legacy-slow-reset 只模擬舊版的慢辨識清除行為。
 
 持續說話時，第一筆字幕通常會多等一次切片（預設約 2 秒）；逐字時間與較長音訊也增加辨識工作量。修訂可能重新翻譯，使 API 字數用量增加；文字未變的定稿會沿用上一版譯文。可在既有 `[stt]` 區塊調整：

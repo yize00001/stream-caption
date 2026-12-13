@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from stream_caption.captions import CaptionUpdate
+    from stream_caption.quality import TranslationContext
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class TranslationJob:
     source_line: str
     generation: int
     submitted: float
+    context: "TranslationContext | None" = None
 
 
 class TranslationQueue:
@@ -193,14 +195,26 @@ class TranslationQueue:
                 if self.active or self.pending:
                     self.cv.wait(0.025)
 
-    def reset(self, clear_context, mark_missing=False):
+    def audio_gap(self):
+        """Keep final requests and their deadlines. Only abandon unfinished drafts."""
         with self.cv:
-            if mark_missing:
-                jobs = list(self.pending.values())
-                if self.active:
-                    jobs.append(self.active[0])
-                for job in jobs:
+            discarded = 0
+            for cid, job in list(self.pending.items()):
+                if not job.update.final:
+                    del self.pending[cid]
                     self._finish(job, TranslationFailure('reset'), None)
+                    discarded += 1
+            if self.active and not self.active[0].update.final:
+                job, _, started = self.active
+                self.active = None
+                self._finish(job, TranslationFailure('reset'), started)
+                discarded += 1
+            self.cache.clear()
+            self.cv.notify()
+            return len(self.pending) + int(self.active is not None), discarded
+
+    def reset(self, clear_context):
+        with self.cv:
             self.pending.clear()
             self.active = None
             self.cache.clear()

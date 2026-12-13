@@ -138,3 +138,24 @@ class TranslationQueueTests(unittest.TestCase):
         self.release.set()
         self.assertEqual(self.take(), ('c', 'ok', 'TL fresh'))
         self.assertEqual(self.called, ['blocked', 'fresh'])
+
+    def test_gap_preserves_active_and_waiting_finals_and_discards_draft(self):
+        self.submit('a', 'blocked', True, 2)
+        self.submit('b', 'old draft', False)
+        self.submit('c', 'old final')
+        self.assertEqual(self.queue.audio_gap(), (2, 1))
+        self.assertEqual(self.take(), ('b', 'reset', ''))
+        self.submit('d', 'after')
+        self.release.set()
+        self.assertEqual([self.take() for _ in range(3)], [
+            ('a', 'ok', 'TL blocked'), ('c', 'ok', 'TL old final'), ('d', 'ok', 'TL after')])
+
+    def test_gap_discards_active_draft_and_pause_cancels_retained_final(self):
+        self.submit('b', 'old final')
+        self.assertEqual(self.queue.audio_gap(), (1, 1))
+        self.assertEqual(self.take(), ('a', 'reset', ''))
+        self.queue.reset(lambda: None)
+        self.submit('c', 'fresh')
+        self.release.set()
+        self.assertEqual(self.take(), ('c', 'ok', 'TL fresh'))
+        self.assertEqual(self.called, ['blocked', 'fresh'])

@@ -36,6 +36,7 @@ class STTSettings:
     model: str = "auto"  # auto / large-v3 / medium / small (auto detects best model for your GPU)
     vocab: list[str] = field(default_factory=list)  # proper nouns for initial_prompt
     beam_size: int = 5  # 1=fastest, 5=most accurate
+    adaptive_catch_up: bool = True
     use_previous_text: bool = False
     quality_filter: bool = True
     min_avg_logprob: float = -1.0

@@ -142,6 +142,10 @@ def _warm_up_model(model, beam_size):
     return (time.perf_counter() - start) * 1000
 
 
+def _effective_beam_size(configured, catch_up):
+    return min(configured, 2) if catch_up else configured
+
+
 def _transcribe(
     model: WhisperModel,
     audio: np.ndarray,
@@ -152,6 +156,7 @@ def _transcribe(
     use_previous_text: bool = False,
     word_timestamps: bool = False,
     hallucination_silence_seconds: float = 1.0,
+    catch_up: bool = False,
 ) -> Transcription:
     """Retain segment timestamps and quality signals for filtering and diagnosis."""
     whisper_lang = None if source_lang == "auto" else source_lang.lower().split("-")[0]
@@ -161,7 +166,9 @@ def _transcribe(
     segments, info = model.transcribe(
         audio,
         language=whisper_lang,
-        beam_size=beam_size,
+        beam_size=_effective_beam_size(beam_size, catch_up),
+        # Avoid repeated temperature fallback decodes only during backlog.
+        **({"temperature": 0.0} if catch_up else {}),
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         initial_prompt=prompt,
@@ -232,7 +239,8 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
         if settings.log.diagnostics_enabled:
             diagnostics_path = log_dir / f"{stamp}.diagnostics.jsonl"
 
-    audio_q = queue.Queue(maxsize=max_chunks * 2)
+    # One extra window of headroom for transient decoding spikes. No prefill.
+    audio_q = queue.Queue(maxsize=max_chunks * 3)
 
     # Open capture only once the model is ready, so startup cannot queue old audio.
     model_name = settings.stt.model
@@ -288,7 +296,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
 
             def options(job):
                 language = job.update.language
-                source, target = context.get(language, job.captured_at)
+                source, target = job.context.get(language, job.captured_at)
                 return dict(source_lang=language, target_lang=tgt,
                             context_source=source, context_target=target,
                             model_type=settings.translation.model_type,
@@ -303,7 +311,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 if update.final:
                     totals['final'] += 1
                     if translation.text:
-                        context.add(update.text, translation.text, update.language, job.captured_at)
+                        job.context.add(update.text, translation.text, update.language, job.captured_at)
                     else:
                         totals['missing'] += 1
                 totals[translation.status] += 1
@@ -362,7 +370,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     line = f"[STT {stt_ms:.0f}ms][{update.language}]{label} {update.text}"
                     print(line)
                     job = TranslationJob(update, chunk.captured_at, window_start, chunk.end_sample,
-                                         stt_ms, line, generation, time.monotonic())
+                                         stt_ms, line, generation, time.monotonic(), context)
                     translations.submit(job, lambda u=update: overlay.upsert(
                         u.caption_id, u.text, PENDING_TEXT, final=u.final))
                     prev_src = update.text
@@ -406,14 +414,18 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     continue
                 if last_audio_end is not None and chunk.start_sample != last_audio_end:
                     gap_seconds = (chunk.start_sample - last_audio_end) / sample_rate
-                    print(f"[WARN] Audio gap {gap_seconds:.1f}s; resetting pending captions")
+                    print(f"[WARN] Audio gap {gap_seconds:.1f}s; starting fresh audio context")
                     audio_chunks.clear()
-                    translations.reset(context.clear, mark_missing=True)
+                    kept, discarded = translations.audio_gap()
+                    # Pre-gap finals retain their own context until they complete.
+                    context = TranslationContext(settings.translation)
                     history.clear()
                     assembler.clear()
                     prev_src = ""
                     _diagnose(diagnostics_file, event="audio_gap",
-                              previous_end=last_audio_end, next_start=chunk.start_sample)
+                              previous_end=last_audio_end, next_start=chunk.start_sample,
+                              retained_finals=kept, cancelled_drafts=discarded,
+                              gap_seconds=gap_seconds)
                 last_audio_end = chunk.end_sample
                 audio_chunks.append(chunk)
                 if stabilize and not assembler.pending:
@@ -437,13 +449,16 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     report_waiting("below_volume", amplitude)
                     continue
 
+                queued_chunks = audio_q.qsize()
+                catch_up = settings.stt.adaptive_catch_up and queued_chunks >= 2
+                capture_age_ms = max(0, (time.monotonic() - chunk.captured_at) * 1000)
                 t0 = time.perf_counter()
                 transcription = _transcribe(
                     model, window,
                     source_lang=src,
                     prev_text=prev_src if settings.stt.use_previous_text else "",
                     vocab=settings.stt.vocab,
-                    beam_size=settings.stt.beam_size,
+                    beam_size=settings.stt.beam_size, catch_up=catch_up,
                     use_previous_text=settings.stt.use_previous_text,
                     word_timestamps=stabilize or (settings.stt.quality_filter
                                                   and settings.stt.hallucination_silence_seconds > 0),
@@ -503,6 +518,9 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 _diagnose(diagnostics_file, event="stt", status=status,
                           window_start_sample=window_start, window_end_sample=chunk.end_sample,
                           stt_ms=stt_ms, slow_stt=stt_ms > 5000,
+                          queued_chunks=queued_chunks, queue_capacity=audio_q.maxsize,
+                          capture_age_ms=capture_age_ms, catch_up=catch_up,
+                          effective_beam_size=_effective_beam_size(settings.stt.beam_size, catch_up),
                           decisions=decisions, selected_text=src_text,
                           amplitude=amplitude,
                           segment_amplitudes=segment_amplitudes,

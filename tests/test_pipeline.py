@@ -502,6 +502,84 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(translate.call_args.kwargs['context_source'], '')
         overlay.translated.assert_called_once()
 
+    def test_catch_up_only_while_at_least_two_chunks_wait(self):
+        @contextmanager
+        def scripted(mic, audio_q, pause, step):
+            self.assertEqual(audio_q.maxsize, 6)
+            for i in range(5):
+                audio_q.put_nowait(AudioChunk(0, i * SAMPLE_RATE, np.ones(SAMPLE_RATE), float(i)))
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        for enabled in (True, False):
+            modes = []
+            def transcribe(*args, **kwargs):
+                modes.append(kwargs['catch_up'])
+                return f'sentence {len(modes)}', 'en'
+
+            self.run_pipeline(transcribe, lambda text, **kwargs: text, recording_factory=scripted,
+                              configure=lambda s: setattr(s.stt, 'adaptive_catch_up', enabled),
+                              stop_after=4, stop_on_source=True)
+            self.assertEqual(modes, [enabled, enabled, False, False])
+
+    def test_catch_up_restricts_decoder_only_during_backlog(self):
+        model = Mock()
+        for active, beam, expected in [(True, 5, 2), (True, 1, 1), (False, 5, 5)]:
+            model.transcribe.return_value = (iter([]), types.SimpleNamespace(
+                language='ja', language_probability=.9, duration_after_vad=1))
+            app._transcribe(model, np.ones(SAMPLE_RATE), beam_size=beam, catch_up=active)
+            opts = model.transcribe.call_args.kwargs
+            self.assertEqual(opts['beam_size'], expected)
+            if active:
+                self.assertEqual(opts['temperature'], 0.0)
+            else:
+                self.assertNotIn('temperature', opts)
+
+    def test_gap_keeps_inflight_final_and_isolates_post_gap_context(self):
+        # The second window is fed only after the provider has started the first.
+        # The first result returns only after the gap and new recognition.
+        new_window = threading.Event()
+        windows = []
+        contexts = []
+
+        def feed(index):
+            audio_queue.put_nowait(AudioChunk(0, index * SAMPLE_RATE,
+                                   np.ones(SAMPLE_RATE, dtype=np.float32), float(index)))
+
+        audio_queue = None
+
+        @contextmanager
+        def scripted(mic, audio_q, pause, step):
+            nonlocal audio_queue
+            audio_queue = audio_q
+            feed(0)
+            feed(1)
+            yield types.SimpleNamespace(is_alive=lambda: True)
+
+        def transcribe(*args, **kwargs):
+            windows.append(len(windows))
+            if len(windows) == 2:
+                new_window.set()
+            return ('before gap' if len(windows) == 1 else 'after gap', 'en')
+
+        def translate(text, **kwargs):
+            contexts.append((kwargs['context_source'], kwargs['context_target']))
+            if text == 'before gap':
+                feed(4)
+                feed(5)
+                if not new_window.wait(1):
+                    raise RuntimeError('recognition stalled')
+            return 'TL ' + text
+
+        def configure(settings):
+            settings.stt.stabilize_captions = True
+            settings.stt.caption_buffer_seconds = 2
+
+        overlay = self.run_pipeline(transcribe, translate, recording_factory=scripted,
+                                    configure=configure, stop_after=2)
+        self.assertEqual([c.args[2] for c in overlay.translated.call_args_list],
+                         ['TL before gap', 'TL after gap'])
+        self.assertEqual(contexts, [('', ''), ('', '')])
+
     def test_gap_requires_fresh_full_window_and_clears_context(self):
         @contextmanager
         def scripted_recording(mic, audio_q, pause, step):
@@ -538,6 +616,10 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(paths), 1)
             records = [json.loads(line) for line in paths[0].read_text(encoding='utf-8').splitlines()]
             self.assertEqual(records[0]['status'], 'accepted')
+            self.assertGreaterEqual(records[0]['capture_age_ms'], 0)
+            self.assertEqual(records[0]['queue_capacity'], 6)
+            self.assertEqual(records[0]['effective_beam_size'], 2 if records[0]['catch_up'] else 5)
+            self.assertEqual(records[0]['catch_up'], records[0]['queued_chunks'] >= 2)
             self.assertEqual(records[0]['segments'][0]['avg_logprob'], -0.1)
             self.assertGreaterEqual(records[1]['queue_ms'], 0)
             self.assertEqual(records[1]['totals']['final'], 1)

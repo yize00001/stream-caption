@@ -23,6 +23,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_invalid_settings_report_specific_key(self):
         cases = [
+            ('[stt]\nadaptive_catch_up = "false"', 'stt.adaptive_catch_up'),
             ('[audio]\nstep_seconds = 0', 'audio.step_seconds'),
             ('[audio]\nwindow_seconds = -1', 'audio.window_seconds'),
             ('[audio]\nwindow_seconds = 1\nstep_seconds = 2', 'audio.window_seconds'),
