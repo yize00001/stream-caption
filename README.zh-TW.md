@@ -169,7 +169,9 @@ target_lang = "en"
 
 音訊中斷時只取消尚未翻完的草稿。已排隊或翻譯中的定稿保留原有期限與字幕 ID，完成後填回原行。後續語音使用獨立上下文。手動暫停仍會取消未完成工作。
 
-音訊佇列最多存放三個視窗（預設 12 秒），不需等滿才開始辨識。`[stt] adaptive_catch_up = true` 時，若還有至少兩塊音訊排隊，暫時將 beam_size 上限降至 2 並停用溫度回退重試。這可能影響積壓時的辨識準確度，設為 false 可維持正常解碼。診斷增加 queued_chunks、queue_capacity、capture_age_ms、catch_up 和 effective_beam_size。缺口事件增加 retained_finals、cancelled_drafts 和 gap_seconds。
+音訊佇列最多存放三個視窗（預設 12 秒），無需預先填滿。啟用 `[stt] adaptive_catch_up = true` 時，只要還有一塊音訊排隊，就把 beam_size 上限降為 2 並停用溫度回退。沒有積壓時維持設定的 beam_size，只在辨識開始後一個切片時間內允許以 0.2、0.4 重試。各解碼組至少嘗試一次，已開始的推論不會中途停止。此取捨可能影響辨識準確度，設 false 可恢復原始解碼策略。
+
+診斷包含 queued_chunks、queue_capacity、capture_age_ms、catch_up、effective_beam_size，以及自動調節時的 decode_groups、decode_retries、retry_deadline_hits。CUDA 與診斷紀錄同時啟用時，每五秒在背景以 nvidia-smi 取樣整張顯卡的使用率及顯存，gpu 欄位可能為空。缺口事件保留 retained_finals、cancelled_drafts、gap_seconds。品質過濾也會聯合檢查高無語音機率、偏低的首項信心及異常快速的中日文尾段對齊。
 
 辨識超過 5 秒仍套用品質檢查並處理排隊音訊。JSONL 的 slow_stt 布林值標記慢辨識，status 保留實際結果。持續落後仍可能增加延遲，佇列滿時會丟棄最舊音訊。高無語音機率且中日文字詞時間異常壓縮時，品質過濾會標記 compressed_word_and_no_speech。離線重播採預設參數，會使用紀錄內的音量與語音比例。--legacy-slow-reset 只模擬舊版的慢辨識清除行為。
 

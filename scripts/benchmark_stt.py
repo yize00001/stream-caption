@@ -24,6 +24,7 @@ import av
 import numpy as np
 
 from stream_caption.__main__ import _transcribe
+from stream_caption.latency import DecodeTemperatures
 from stream_caption.captions import CaptionAssembler
 from stream_caption.quality import sanitize_diagnostic
 from stream_caption.settings import load_settings
@@ -120,13 +121,18 @@ def main():
                         counts['below_volume_windows'] += 1
                     else:
                         before = time.perf_counter()
-                        result = _transcribe(model, window, source_lang='ja',
+                        schedule = (DecodeTemperatures(settings.audio.step_seconds, False)
+                                    if settings.stt.adaptive_catch_up else None)
+                        result = _transcribe(model, window, temperatures=schedule, source_lang='ja',
                             vocab=settings.stt.vocab, beam_size=settings.stt.beam_size,
                             word_timestamps=True,
                             hallucination_silence_seconds=(settings.stt.hallucination_silence_seconds
                                                           if settings.stt.quality_filter else 0))
                         elapsed = (time.perf_counter() - before) * 1000
                         timings.append(elapsed)
+                        if schedule:
+                            counts['decode_retries'] += schedule.retries
+                            counts['retry_deadline_hits'] += schedule.skipped
                         ratio = result.speech_seconds / (len(window) / 16000)
                         requires_confirmation = settings.stt.quality_filter and ratio < settings.stt.min_speech_ratio
                         accepted, decisions = [], []

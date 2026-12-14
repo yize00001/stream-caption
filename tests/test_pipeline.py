@@ -502,7 +502,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(translate.call_args.kwargs['context_source'], '')
         overlay.translated.assert_called_once()
 
-    def test_catch_up_only_while_at_least_two_chunks_wait(self):
+    def test_catch_up_from_first_queued_chunk(self):
         @contextmanager
         def scripted(mic, audio_q, pause, step):
             self.assertEqual(audio_q.maxsize, 6)
@@ -514,12 +514,16 @@ class PipelineTests(unittest.TestCase):
             modes = []
             def transcribe(*args, **kwargs):
                 modes.append(kwargs['catch_up'])
+                if enabled:
+                    self.assertEqual(len(kwargs['temperatures']), 1 if kwargs['catch_up'] else 3)
+                else:
+                    self.assertIsNone(kwargs['temperatures'])
                 return f'sentence {len(modes)}', 'en'
 
             self.run_pipeline(transcribe, lambda text, **kwargs: text, recording_factory=scripted,
                               configure=lambda s: setattr(s.stt, 'adaptive_catch_up', enabled),
                               stop_after=4, stop_on_source=True)
-            self.assertEqual(modes, [enabled, enabled, False, False])
+            self.assertEqual(modes, [enabled, enabled, enabled, False])
 
     def test_catch_up_restricts_decoder_only_during_backlog(self):
         model = Mock()
@@ -618,8 +622,10 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(records[0]['status'], 'accepted')
             self.assertGreaterEqual(records[0]['capture_age_ms'], 0)
             self.assertEqual(records[0]['queue_capacity'], 6)
+            self.assertEqual(records[0]['decode_retries'], 0)
+            self.assertIsNone(records[0]['gpu'])
             self.assertEqual(records[0]['effective_beam_size'], 2 if records[0]['catch_up'] else 5)
-            self.assertEqual(records[0]['catch_up'], records[0]['queued_chunks'] >= 2)
+            self.assertEqual(records[0]['catch_up'], records[0]['queued_chunks'] >= 1)
             self.assertEqual(records[0]['segments'][0]['avg_logprob'], -0.1)
             self.assertGreaterEqual(records[1]['queue_ms'], 0)
             self.assertEqual(records[1]['totals']['final'], 1)

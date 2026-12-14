@@ -13,6 +13,17 @@ def speech(text, start=0, end=1, logprob=-0.1, no_speech=0.01, compression=1.0):
 
 
 class QualityTests(unittest.TestCase):
+    def test_fast_final_token_requires_weak_onset_and_high_no_speech(self):
+        for onset, ns, duration, reject in [
+                (.06, .85, .58, True), (.8, .85, .58, False),
+                (.06, .25, .58, False), (.06, .85, 1.2, False)]:
+            with self.subTest(onset=onset, ns=ns, duration=duration):
+                words = (SpeechWord('お', 0, .4, onset), SpeechWord('話', .4, .6, .98),
+                         SpeechWord('ありがとうございました', .6, .6 + duration, .99))
+                seg = SpeechSegment('お話ありがとうございました', 0, .6 + duration,
+                                    -.6, ns, 1, words)
+                self.assertEqual(bool(seg.rejection_reason(STTSettings(), speech_ratio=.8)), reject)
+
     def test_compressed_alignment_needs_both_high_no_speech_and_timing_anomaly(self):
         for ns, end, enabled, expected in [
                 (.77, 1.12, True, 'compressed_word_and_no_speech'),

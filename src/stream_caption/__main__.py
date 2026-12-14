@@ -52,6 +52,7 @@ import pystray
 
 from stream_caption.settings import SettingsError, load_settings
 from stream_caption.audio import SAMPLE_RATE, PauseState, drain_audio, recording
+from stream_caption.latency import DecodeTemperatures, GpuSampler
 from stream_caption.overlay import PENDING_TEXT, SubtitleOverlay
 from stream_caption.quality import (
     SpeechSegment, SpeechWord, Transcription, SegmentHistory, TranslationContext, sanitize_diagnostic,
@@ -157,18 +158,23 @@ def _transcribe(
     word_timestamps: bool = False,
     hallucination_silence_seconds: float = 1.0,
     catch_up: bool = False,
+    temperatures: DecodeTemperatures | None = None,
 ) -> Transcription:
     """Retain segment timestamps and quality signals for filtering and diagnosis."""
     whisper_lang = None if source_lang == "auto" else source_lang.lower().split("-")[0]
     # Hotwords are hints, not a guarantee against hallucinations.
     hotwords = " ".join(vocab) if vocab else None
     prompt = (prev_text or None) if use_previous_text else None
+    decode_options = {}
+    if temperatures is not None:
+        decode_options['temperature'] = temperatures
+    elif catch_up:
+        decode_options['temperature'] = 0.0
     segments, info = model.transcribe(
         audio,
         language=whisper_lang,
         beam_size=_effective_beam_size(beam_size, catch_up),
-        # Avoid repeated temperature fallback decodes only during backlog.
-        **({"temperature": 0.0} if catch_up else {}),
+        **decode_options,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         initial_prompt=prompt,
@@ -260,6 +266,10 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
         log_file = resources.enter_context(open(log_path, "w", encoding="utf-8")) if log_path else None
         diagnostics_file = (resources.enter_context(open(diagnostics_path, "w", encoding="utf-8"))
                             if diagnostics_path else None)
+        gpu = None
+        if diagnostics_file is not None and getattr(getattr(model, 'model', None), 'device', None) == 'cuda':
+            gpu = GpuSampler()
+            resources.callback(gpu.close)
         mic = resources.enter_context(sc.get_microphone(speaker.id, include_loopback=True).recorder(
             samplerate=sample_rate))
         with recording(mic, audio_q, pause_evt, audio_cfg.step_seconds) as rec_thread:
@@ -450,7 +460,9 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     continue
 
                 queued_chunks = audio_q.qsize()
-                catch_up = settings.stt.adaptive_catch_up and queued_chunks >= 2
+                adaptive = settings.stt.adaptive_catch_up
+                catch_up = adaptive and queued_chunks >= 1
+                temperatures = DecodeTemperatures(audio_cfg.step_seconds, catch_up) if adaptive else None
                 capture_age_ms = max(0, (time.monotonic() - chunk.captured_at) * 1000)
                 t0 = time.perf_counter()
                 transcription = _transcribe(
@@ -458,7 +470,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     source_lang=src,
                     prev_text=prev_src if settings.stt.use_previous_text else "",
                     vocab=settings.stt.vocab,
-                    beam_size=settings.stt.beam_size, catch_up=catch_up,
+                    beam_size=settings.stt.beam_size, catch_up=catch_up, temperatures=temperatures,
                     use_previous_text=settings.stt.use_previous_text,
                     word_timestamps=stabilize or (settings.stt.quality_filter
                                                   and settings.stt.hallucination_silence_seconds > 0),
@@ -520,6 +532,10 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                           stt_ms=stt_ms, slow_stt=stt_ms > 5000,
                           queued_chunks=queued_chunks, queue_capacity=audio_q.maxsize,
                           capture_age_ms=capture_age_ms, catch_up=catch_up,
+                          decode_groups=temperatures.groups if temperatures else None,
+                          decode_retries=temperatures.retries if temperatures else None,
+                          retry_deadline_hits=temperatures.skipped if temperatures else None,
+                          gpu=gpu.snapshot() if gpu else None,
                           effective_beam_size=_effective_beam_size(settings.stt.beam_size, catch_up),
                           decisions=decisions, selected_text=src_text,
                           amplitude=amplitude,

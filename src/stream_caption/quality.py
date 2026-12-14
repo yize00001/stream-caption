@@ -56,13 +56,22 @@ class SpeechSegment:
 
     def _compressed_cjk_word(self):
         # Japanese alignment tokens can contain an entire phrase. Ignore ordinary
-        # subwords and require corroborating unusually stretched adjacent timing.
+        # subwords and require another timing or confidence signal.
         for previous, word in zip(self.words, self.words[1:]):
-            if (self.start <= previous.start < previous.end <= word.start <= word.end
-                    and word.end <= self.end + 0.02
-                    and previous.end - previous.start >= 0.75
-                    and word.end - word.start <= 0.15
-                    and len(re.findall(r'[\u3040-\u30ff\u3400-\u9fff]', word.word)) >= 8):
+            if not (self.start <= previous.start < previous.end <= word.start <= word.end
+                    and word.end <= self.end + 0.02):
+                continue
+            characters = len(re.findall(r'[\u3040-\u30ff\u3400-\u9fff]', word.word))
+            if characters < 8:
+                continue
+            duration = word.end - word.start
+            if previous.end - previous.start >= 0.75 and duration <= 0.15:
+                return True
+            # A weak onset plus a whole clause squeezed into a short final
+            # token is suspicious only together with the caller's no-speech gate.
+            if (len(self.words) >= 3 and word is self.words[-1]
+                    and 0 <= self.words[0].probability < 0.1
+                    and duration * 18 < characters):
                 return True
         return False
 
