@@ -45,6 +45,8 @@ caption_stability_passes = 2 # Draft observations; sparse candidates need at lea
 [translation]
 timeout_seconds = 4.0   # Provider wait limit; queued captions expire separately after twice this value
 source_lang = "auto"    # "auto" or: ja en ko zh fr de
+# Auto only. Kana can correct the translation source. Stabilized captions double-check uncertain speech. Other languages remain available.
+preferred_languages = []  # ["ja", "en"]
 target_lang = "zh-TW"   # zh-TW zh-CN en ja ko fr de
 context_max_sentences = 3
 context_max_characters = 1000 # Combined source + translated context, complete pairs

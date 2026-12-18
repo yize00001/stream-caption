@@ -109,6 +109,8 @@ vocab = [                    # 幫助 Whisper 辨識的專有名詞
 
 [translation]
 source_lang = "auto"         # "auto" 或指定：ja en ko zh fr de
+# 僅 auto 生效。日文假名可修正翻譯來源，低信心且疑似無人聲時等待確認。其他語言仍可使用。
+preferred_languages = []  # ["ja", "en"]
 target_lang = "zh-TW"        # zh-TW zh-CN en ja ko fr de
 
 [overlay]

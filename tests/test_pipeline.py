@@ -275,7 +275,9 @@ class PipelineTests(unittest.TestCase):
     def test_stalled_translation_keeps_source_and_allows_next_recognition(self):
         release = threading.Event()
         finished = threading.Event()
-        def blocked(*args, **kwargs):
+        def blocked(text, **kwargs):
+            if text == 'next sentence':
+                return 'fresh translation'
             release.wait(2)
             finished.set()
             return 'late translation'
@@ -291,10 +293,11 @@ class PipelineTests(unittest.TestCase):
             overlay = self.run_pipeline(transcribe, translate, stop_after=2,
                 recording_factory=scripted, configure=lambda s: setattr(s.translation, 'timeout_seconds', 0.1))
             self.assertEqual(transcribe.call_count, 2)
-            translate.assert_called_once()
+            self.assertEqual(translate.call_count, 2)
+            self.assertFalse(finished.is_set())
             self.assertEqual([call.args for call in overlay.completed.call_args_list], [
                 ('first sentence', '[翻譯暫時不可用]'),
-                ('next sentence', '[翻譯暫時不可用]')])
+                ('next sentence', 'fresh translation')])
         finally:
             release.set()
             self.assertTrue(finished.wait(1))

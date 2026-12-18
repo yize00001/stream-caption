@@ -59,6 +59,7 @@ class LogSettings:
 @dataclass
 class TranslationSettings:
     timeout_seconds: float = 4.0  # Caller deadline across primary and fallback translation
+    preferred_languages: list[str] = field(default_factory=list)
     source_lang: str = "auto"   # "auto" or ISO 639-1: ja en ko zh fr de
     target_lang: str = "zh-TW"  # zh-TW zh-CN en ja ko fr de
     context_max_sentences: int = 3

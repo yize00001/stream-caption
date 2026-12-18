@@ -9,10 +9,11 @@ from pathlib import Path
 from stream_caption.audio import SAMPLE_RATE
 from stream_caption.captions import CaptionAssembler
 from stream_caption.quality import SpeechSegment, SpeechWord
+from stream_caption.language import needs_confirmation, route_caption, suspect_tail
 from stream_caption.settings import Settings
 
 
-def assemble(records, *, legacy_slow_reset=False):
+def assemble(records, *, legacy_slow_reset=False, preferred_languages=None):
     settings = Settings()
     assembler = CaptionAssembler(
         max_buffer_seconds=settings.stt.caption_buffer_seconds,
@@ -20,6 +21,7 @@ def assemble(records, *, legacy_slow_reset=False):
         stability_passes=settings.stt.caption_stability_passes,
         min_text_length=settings.audio.min_text_length,
     )
+    routing = preferred_languages
     updates = []
     counts = Counter()
     for row in records:
@@ -38,6 +40,8 @@ def assemble(records, *, legacy_slow_reset=False):
             if slow and legacy_slow_reset:
                 assembler.clear()
                 continue
+            if routing is None:
+                routing = row.get('preferred_languages', [])
             accepted, rejected = [], []
             segments = row.get('segments', [])
             counts['input_stt_windows'] += 1
@@ -50,6 +54,8 @@ def assemble(records, *, legacy_slow_reset=False):
                 reason = seg.rejection_reason(settings.stt, amplitude=volume,
                     silence_threshold=settings.audio.silence_threshold,
                     speech_ratio=row.get('speech_ratio'))
+                if not reason and suspect_tail(routing, accepted, seg):
+                    reason = 'uncertain_foreign_tail'
                 if reason or ('segment_amplitudes' in row and volume is None):
                     counts[reason or 'invalid_audio_span'] += 1
                     rejected.append(seg)
@@ -60,13 +66,20 @@ def assemble(records, *, legacy_slow_reset=False):
             start = row['window_start_sample']
             if rejected:
                 assembler.reject_unpublished(rejected, start)
-            batch = assembler.observe(accepted, start, row['window_end_sample'], row['language'],
-                                      requires_confirmation=row.get('requires_confirmation', False))
+            language = row['language']
+            confirm = row.get('requires_confirmation', False)
+            if preferred_languages is not None or 'sparse_confirmation' in row:
+                check = needs_confirmation(
+                    routing, language, row.get('language_probability'), accepted)
+                confirm = row.get('sparse_confirmation', confirm) or check
+                counts['language_checks'] += int(check)
+            batch = assembler.observe(accepted, start, row['window_end_sample'], language,
+                                      requires_confirmation=confirm)
             if slow:
                 counts['slow_finals'] += sum(u.final for u in batch)
             updates.extend(batch)
     counts.update(assembler.counters())
-    return updates, counts
+    return [route_caption(u, routing or []) for u in updates], counts
 
 
 def overlaps(texts):

@@ -50,6 +50,7 @@ from faster_whisper import WhisperModel
 from PIL import Image, ImageDraw
 import pystray
 
+from stream_caption.language import needs_confirmation, route_caption, suspect_tail
 from stream_caption.settings import SettingsError, load_settings
 from stream_caption.audio import SAMPLE_RATE, PauseState, drain_audio, recording
 from stream_caption.latency import DecodeTemperatures, GpuSampler
@@ -367,13 +368,16 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
             def report_unconfirmed_discard(previous_count):
                 count = assembler.discarded_unconfirmed - previous_count
                 if count:
-                    print(f"[FILTER] unconfirmed_sparse_audio count={count}")
+                    print(f"[FILTER] unconfirmed_hypothesis count={count}")
                     _diagnose(diagnostics_file, event="caption_discard",
-                              reason="unconfirmed_sparse_audio", count=count)
+                              reason="unconfirmed_hypothesis", count=count)
+
+            preferred = settings.translation.preferred_languages if src == "auto" else []
 
             def publish(updates, chunk, window_start, stt_ms):
                 nonlocal prev_src, first_caption_shown, last_caption_end
                 for update in updates:
+                    update = route_caption(update, preferred)
                     if stop_evt.is_set() or not pause_evt.accepts(generation):
                         return
                     label = f"[caption {update.caption_id} rev={update.revision} final={update.final}]"
@@ -495,6 +499,8 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                         speech_ratio=speech_ratio)
                     if not reason and segment_amplitude is None:
                         reason = "invalid_audio_span"
+                    if not reason and suspect_tail(preferred, quality_segments, segment):
+                        reason = "uncertain_foreign_tail"
                     decisions.append(reason or "passed_quality")
                     if not reason:
                         quality_segments.append(segment)
@@ -507,6 +513,11 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 fresh = (quality_segments if stabilize
                          else history.select(quality_segments, window_start))
                 src_text = "".join(segment.text for segment in fresh).strip()
+                effective_src = transcription.language if src == "auto" else src
+                language_check = needs_confirmation(
+                    preferred, effective_src, transcription.language_probability, fresh)
+                sparse_check = requires_confirmation
+                requires_confirmation = sparse_check or language_check
                 status = "accepted"
                 if stop_evt.is_set() or not pause_evt.accepts(generation):
                     status = "obsolete"
@@ -542,6 +553,9 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                           segment_amplitudes=segment_amplitudes,
                           speech_ratio=speech_ratio,
                           requires_confirmation=requires_confirmation and stabilize,
+                          preferred_languages=preferred,
+                          sparse_confirmation=sparse_check and stabilize,
+                          language_confirmation=language_check and stabilize,
                           **transcription.diagnostics())
                 report_waiting(status, amplitude)
                 if stt_ms > 5000 and status != "obsolete":
@@ -551,7 +565,6 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 if status not in ("accepted", "no_accepted_speech"):
                     continue
                 if stabilize:
-                    effective_src = transcription.language if src == "auto" else src
                     if rejected_segments and assembler.reject_unpublished(rejected_segments, window_start):
                         print("[FILTER] rejected_pending_hypothesis")
                         _diagnose(diagnostics_file, event="caption_discard",
@@ -568,7 +581,6 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     publish(updates, chunk, window_start, stt_ms)
                     trim_sealed_audio()
                 elif status == "accepted":
-                    effective_src = transcription.language if src == "auto" else src
                     publish([CaptionUpdate(uuid.uuid4().hex, src_text, effective_src, True, 1, "legacy")],
                             chunk, window_start, stt_ms)
                     if not stop_evt.is_set() and pause_evt.accepts(generation):

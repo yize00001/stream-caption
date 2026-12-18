@@ -116,6 +116,8 @@ vocab = [                    # proper nouns for better STT recognition
 
 [translation]
 source_lang = "auto"         # "auto" or: ja en ko zh fr de
+# Auto only. Kana can correct the translation source. Stabilized captions double-check uncertain speech. Other languages remain available.
+preferred_languages = []  # ["ja", "en"]
 target_lang = "zh-TW"        # zh-TW zh-CN en ja ko fr de
 
 [overlay]

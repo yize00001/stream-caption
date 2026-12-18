@@ -22,13 +22,18 @@ class TranslationFailure:
 class TranslationRunner:
     def __init__(self):
         self._lock = threading.Lock()
-        self._active = False
+        self._deadlines = {}
 
-    def try_start(self, function, *, args=(), **kwargs):
+    def try_start(self, function, *, args=(), recovery_deadline=None, **kwargs):
+        # A timed-out SDK call can outlive its caption. Permit only one
+        # replacement, even across resets and watchdog restarts.
+        token = object()
         with self._lock:
-            if self._active:
-                return None
-            self._active = True
+            if self._deadlines:
+                if (recovery_deadline is None or len(self._deadlines) >= 2
+                        or any(d is None or d > time.monotonic() for d in self._deadlines.values())):
+                    return None
+            self._deadlines[token] = recovery_deadline
         future = Future()
 
         def work():
@@ -38,7 +43,7 @@ class TranslationRunner:
                 result = TranslationFailure('error', errors=(type(exc).__name__,))
             finally:
                 with self._lock:
-                    self._active = False
+                    self._deadlines.pop(token, None)
             future.set_result(result)
 
         thread = threading.Thread(target=work, name='caption-translation', daemon=True)
@@ -46,7 +51,7 @@ class TranslationRunner:
             thread.start()
         except Exception:
             with self._lock:
-                self._active = False
+                self._deadlines.pop(token, None)
             raise
         return future
 
@@ -69,7 +74,7 @@ class TranslationRunner:
                     return TranslationFailure('timeout', errors=('translation: wait deadline exceeded',))
 
 
-# Shared across watchdog restarts: at most one unfinished request, no work queue.
+# Shared across watchdog restarts: one live request and at most one overdue call.
 translation_runner = TranslationRunner()
 
 
@@ -87,7 +92,7 @@ class TranslationJob:
 
 
 class TranslationQueue:
-    """One provider slot. Only the latest revision of each visible row waits."""
+    """One live translation at a time. Only the latest revision of each visible row waits."""
 
     def __init__(self, runner, translate, options, deliver, valid, timeout, capacity=8):
         self.runner = runner
@@ -173,7 +178,7 @@ class TranslationQueue:
             result = translate(job.update.text, **options)
             return result if time.monotonic() <= deadline else TranslationFailure('timeout')
 
-        future = self.runner.try_start(request)
+        future = self.runner.try_start(request, recovery_deadline=deadline)
         if future is not None:
             del self.pending[cid]
             self.active = job, future, started

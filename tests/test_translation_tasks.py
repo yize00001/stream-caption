@@ -33,7 +33,7 @@ class TranslationRunnerTests(unittest.TestCase):
             self.assertTrue(finished.wait(1))
         # Synchronize with the worker's finally block without arbitrary sleeps.
         with runner._lock:
-            active = runner._active
+            active = bool(runner._deadlines)
         if active:
             for thread in threading.enumerate():
                 if thread.name == 'caption-translation':
@@ -98,6 +98,15 @@ class TranslationQueueTests(unittest.TestCase):
 
     def take(self):
         return self.outputs.get(timeout=1)
+
+    def test_two_overdue_requests_still_bound_concurrency(self):
+        runner = TranslationRunner()
+        first = runner.try_start(self.release.wait, args=(2,), recovery_deadline=time.monotonic()-1)
+        second = runner.try_start(self.release.wait, args=(2,), recovery_deadline=time.monotonic()-1)
+        self.assertIsNone(runner.try_start(lambda: None, recovery_deadline=time.monotonic()+1))
+        self.release.set()
+        self.assertTrue(first.result(timeout=1))
+        self.assertTrue(second.result(timeout=1))
 
     def test_finals_pass_drafts_and_multiple_finals_recover_in_order(self):
         self.submit('b', 'draft', False)
