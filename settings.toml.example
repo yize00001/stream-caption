@@ -26,21 +26,27 @@ device = ""                # Speaker name substring to match, empty = system def
 model = "auto"           # auto (recommended) / large-v3 (~3GB) / medium (~1.5GB) / small (~500MB)
                          # auto: picks large-v3 if ≥4GB VRAM, medium if 2-3GB, small otherwise
 beam_size = 5            # STT accuracy vs speed: 1=fastest, 5=most accurate (default)
+adaptive_catch_up = true # Limit retries and reduce beam size when audio is waiting
 use_previous_text = false # Avoid prompting Whisper with the previous caption
 quality_filter = true    # Conservative joint checks; scores are not accuracy percentages
 min_avg_logprob = -1.0
 max_no_speech_prob = 0.6
+min_speech_ratio = 0.3   # Sparse+high no_speech: reject; sparse captions need confirmation; 0 disables both
 max_compression_ratio = 2.4
+hallucination_silence_seconds = 1.0 # Anomalous word timing near silence; 0 disables this heuristic
 stabilize_captions = true  # Grow the pending audio buffer and revise one caption in place
 caption_buffer_seconds = 8 # Buffer cap, rounded to chunks; at least audio.window_seconds
 caption_silence_seconds = 0.8
-caption_stability_passes = 2 # Observations before a draft appears; silence may finalize sooner
+caption_stability_passes = 2 # Draft observations; sparse candidates need at least 2 even to finalize
 # vocab = [              # Uncomment to add proper nouns for better recognition
 #     "にじさんじ", "ホロライブ",
 # ]
 
 [translation]
+timeout_seconds = 4.0   # Provider wait limit; queued captions expire separately after twice this value
 source_lang = "auto"    # "auto" or: ja en ko zh fr de
+# Auto only. Kana can correct the translation source. Stabilized captions double-check uncertain speech. Other languages remain available.
+preferred_languages = []  # ["ja", "en"]
 target_lang = "zh-TW"   # zh-TW zh-CN en ja ko fr de
 context_max_sentences = 3
 context_max_characters = 1000 # Combined source + translated context, complete pairs
@@ -52,6 +58,10 @@ topic_context = ""      # Optional topic background, ideally in the source langu
 # Recognition hints belong in [stt] vocab, e.g. ["ちゃんぽん", "飲酒部", "ぶいすぽっ！"]
 
 [log]
+# Optional deletion of old sessions at logging startup. Zero disables each rule.
+# Protect the last 24 hours. Example limits are 7 days and 256 MiB.
+retention_days = 0
+archive_mib = 0
 enabled = false  # Set to true to save transcription logs to logs/
 diagnostics_enabled = false # Opt-in JSONL: source/translation, scores, decisions, backend, timings
 

@@ -116,6 +116,8 @@ vocab = [                    # proper nouns for better STT recognition
 
 [translation]
 source_lang = "auto"         # "auto" or: ja en ko zh fr de
+# Auto only. Kana can correct the translation source. Stabilized captions double-check uncertain speech. Other languages remain available.
+preferred_languages = []  # ["ja", "en"]
 target_lang = "zh-TW"        # zh-TW zh-CN en ja ko fr de
 
 [overlay]
@@ -167,7 +169,17 @@ target_lang = "en"
 
 After the configured observation count, captions finalize on an estimated 0.8-second pause, or at the buffer limit. A subsequent no-speech window can also seal pending speech. The default cap is 8 seconds; the effective cap is the larger of `audio.window_seconds` and `caption_buffer_seconds`, rounded up to a chunk boundary. Only finalized successful translations enter context.
 
-Drafts are marked `[暫定]` (provisional); corrections can include sentence-final negation. Japanese, Chinese and Korean retain complete segments and suppress only identical overlapping sealed segments, since alignment entries can be subword pieces. This may retain some repeated context. Word timings remain in diagnostics, and other languages can use whole word entries for overlap removal. Long sentences can still split at the cap, and recognition itself can return fragments.
+Drafts are marked `[暫定]`. With the default stability settings, two growing windows can confirm an internal pause before publication. The preceding text must agree and both pause edges must be within 250 ms. The second clause receives its own caption ID and may need another observation. The buffer cap can still split long sentences.
+
+For Japanese, Chinese and Korean, matching timed replays can include a complete suffix of at least five characters ending within 200 ms of the sealed boundary. Partial replays need five characters with punctuation or seven characters across at least three alignment entries within 100 ms without punctuation. Uncertain boundaries can leave duplicates. Optional caption assembly diagnostics include cumulative `confirmed_gaps`, `trimmed_replays` and `sparse_conflicts`. These count decisions, not verified errors.
+
+Audio gaps discard unfinished drafts while queued and running finals keep their original deadlines and caption IDs. Later speech starts with separate translation context. Pausing still cancels outstanding work.
+
+The capture queue holds up to three windows without prefill. With `[stt] adaptive_catch_up = true`, a single waiting chunk caps beam size at two and disables temperature fallback. Without backlog, normal beam size applies and the decoder may retry at 0.2 and 0.4 only within one capture step from STT start. Each decode group always gets a first attempt. Active inference cannot be interrupted. This tradeoff may affect recognition accuracy. Set the option to false to restore the library defaults.
+
+Diagnostic STT events include queued_chunks, queue_capacity, capture_age_ms, catch_up, effective_beam_size, decode_groups, decode_retries and retry_deadline_hits. The last three counters are unavailable with adaptive decoding off. With CUDA and diagnostic logging, a background sampler queries GPU load and memory every five seconds via nvidia-smi. The gpu field may be null and describes total device use. Gap events include retained_finals, cancelled_drafts and gap_seconds. The quality filter also checks for low initial token confidence and unusually fast final CJK alignment together with high no-speech probability.
+
+Recognition over five seconds still goes through quality checks and keeps buffered audio. Diagnostics mark slow_stt separately from status. Sustained overload can increase latency and evict the oldest audio. The quality filter flags compressed_word_and_no_speech for unusually compressed Japanese or Chinese alignment with high no-speech probability. Offline replay uses defaults and recorded volume and speech ratios where available. --legacy-slow-reset simulates only the former slow-recognition reset.
 
 Continuous speech typically waits one extra chunk before the first draft (about 2 seconds by default). Longer audio and word alignment add STT work; revised drafts can increase translated character usage. An unchanged final caption reuses its translation. Settings under `[stt]` are `stabilize_captions`, `caption_buffer_seconds = 8`, `caption_silence_seconds = 0.8` and `caption_stability_passes = 2`. Disable stabilization to use the previous rolling-window mode. Pause transitions and audio gaps clear pending state. Short drafts wait; final captions may retain two-character replies, while single-character replies require the configured observation count.
 
@@ -183,9 +195,18 @@ Replay does not call translation APIs. Old fixed-window logs cannot reproduce lo
 
 ## Recognition and translation quality
 
+Recognition posts the source immediately. One background provider request runs at a time, with up to eight waiting captions. Finals take priority. New revisions replace queued drafts and identical text can reuse an in-flight request. On overflow the oldest draft is dropped first, otherwise the oldest waiting final.
+
+The provider wait limit is set by `[translation] timeout_seconds` (default 4 s). Queue expiry is twice that limit, separate from the request deadline. Late results are ignored. A stalled request still occupies the single provider slot until it exits. Missing translations keep the source visible. Diagnostics include queue and translation latency. The missing counter covers completed finals without translations, excluding speech never recognized and work cancelled on pause or shutdown.
+
+Startup loads and warms up the recognizer with synthetic silence before audio capture opens. `Model loaded` is followed by `Recognizer ready`; `Listening` means capture has started. With the default 4-second window and two observations, the first caption commonly needs about 4–6 seconds of audio plus recognition/translation time, and may take longer when speech is rejected. `[LISTEN]` periodically reports volume and recognition outcomes until the first caption, including silent or empty-recognition windows. Warm-up reduces first-inference overhead during playback; it does not remove startup loading time or guarantee latency.
+
 - `zh-TW` requests native Traditional Chinese (`ZH-HANT`) from DeepL, retaining the existing OpenCC Taiwan wording conversion.
 - In legacy mode, deduplication suppresses identical text covering overlapping audio; reworded or differently segmented overlaps may still repeat. The default stabilization mode revises pending text under one caption ID.
 - Whisper defaults to no previous-caption prompt (`[stt] use_previous_text = false`). Final quality filtering combines low log probability with high no-speech probability or repetition, rather than banning greeting phrases. Configure `quality_filter`, `min_avg_logprob`, `max_no_speech_prob` and `max_compression_ratio` under `[stt]`. Scores are not accuracy percentages; tune with real audio.
+- Quality filtering also checks each segment's original audio span against `[audio] silence_threshold`, with 150 ms padding for alignment drift. This can reject text attributed to a quiet pause even when earlier speech makes the whole window loud. Very quiet speech may also be rejected; energy alone cannot distinguish speech from music. With quality filtering enabled, `[stt] hallucination_silence_seconds = 1.0` enables faster-whisper's word-timing anomaly/silence heuristic; `0` disables that heuristic. Neither check guarantees correct recognition. Console `[STT-Q]` lines expose per-segment scores and decisions; optional JSONL adds `segment_amplitudes`. `speech_ratio` is the VAD-retained duration fraction, not a confidence score.
+- A segment with high no-speech probability is also rejected when the window's VAD-retained fraction is below `[stt] min_speech_ratio` (default `0.3`). Both conditions must hold; sparse audio alone or high no-speech alone does not trigger this rule. Set `min_speech_ratio = 0` to disable it. This can catch fluent hallucinations during pauses with audible background sound, but may also omit real short/quiet speech; validate against audio before treating it as a quality improvement.
+- In stabilized-caption mode, sparse candidates that pass filtering also need at least `max(2, caption_stability_passes)` observations of the pending utterance before any draft or final output. Silence, language/window changes and the buffer cap discard an unconfirmed sparse candidate instead of publishing it. A sparse update must agree with the previous normalized text on overlapping audio to inherit its observations. A conflicting sparse guess cannot replace a visible draft. Repeated guesses can still be wrong. Real sparse phrases recognized only once can be lost. With quality filtering off or `min_speech_ratio = 0`, this extra requirement is disabled; legacy immediate-caption mode does not apply it. `[FILTER] unconfirmed_sparse_audio` reports these discards. Console scores now use four decimal places so rounding near thresholds is visible.
 - Translation context keeps up to 3 complete pairs, 1000 combined characters and 15 seconds of same-language history. Language changes, pause transitions and audio gaps reset it. See `[translation] context_max_sentences`, `context_max_characters` and `context_max_age_seconds`.
 - `[translation] model_type` accepts `default` (omit the API option), `latency_optimized`, `quality_optimized` or `prefer_quality_optimized`. Availability depends on the language pair and account; compare quality and latency before changing it.
 - `[translation] glossary_id` accepts an existing DeepL glossary ID matching the language pair; empty disables it. The app does not create glossaries. STT `vocab` hints and translation glossaries serve different purposes.
@@ -248,3 +269,8 @@ model = "medium"   # change from large-v3 if your PC is slow or has limited VRAM
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — Speech recognition
 - [DeepL](https://www.deepl.com) — Neural machine translation
 - [Ollama](https://ollama.com) — Local LLM runtime
+
+
+## Caption privacy
+
+Logs and diagnostics contain source text and translations. Both default to off. DeepL receives recognized text and configured context. Keep .env and logs private. Under [log], retention_days = 7 and archive_mib = 256 opt into permanent cleanup at logging startup. Each defaults to 0 (disabled). Expired sessions and then the oldest sessions over budget are removed. Sessions updated within 24 hours are protected even above budget.

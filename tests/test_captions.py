@@ -10,6 +10,57 @@ def segment(text, start, end, words=()):
 
 
 class CaptionAssemblerTests(unittest.TestCase):
+    def test_later_rejection_of_same_audio_invalidates_unpublished_hypothesis(self):
+        assembler = CaptionAssembler()
+        text = 'ご視聴ありがとうございました'
+        pieces = [segment(text, 0.05, 1.03)]
+        self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja'), [])
+        self.assertTrue(assembler.reject_unpublished([segment(text + '。', 0.05, 1.03)], 0))
+        self.assertEqual(assembler.observe([], 0, 6 * SAMPLE_RATE, 'ja'), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_rejected, 1)
+
+    def test_rejected_different_text_or_audio_does_not_erase_short_speech(self):
+        for text, offset in (('別の内容', 0), ('誰から', 5 * SAMPLE_RATE)):
+            assembler = CaptionAssembler()
+            self.assertEqual(self.observe(assembler, '誰から', 2), [])
+            self.assertFalse(assembler.reject_unpublished([segment(text, 0, 2)], offset))
+            self.assertEqual(assembler.advance(4)[0].text, '誰から')
+
+    def test_sparse_single_observation_is_not_finalized_by_silence(self):
+        assembler = CaptionAssembler()
+        self.assertEqual(assembler.observe([segment('ご視聴ありがとうございました', 0, 1)],
+            0, 4 * SAMPLE_RATE, 'ja', requires_confirmation=True), [])
+        self.assertEqual(assembler.advance(6), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_unconfirmed, 1)
+
+    def test_sparse_unconfirmed_hypothesis_cannot_escape_at_buffer_limit(self):
+        assembler = CaptionAssembler()
+        self.assertEqual(assembler.observe([segment('ご視聴ありがとうございました', 0, 1)],
+            0, 8 * SAMPLE_RATE, 'ja', requires_confirmation=True), [])
+        self.assertFalse(assembler.pending)
+        self.assertEqual(assembler.discarded_unconfirmed, 1)
+
+    def test_sparse_short_phrase_survives_two_observations(self):
+        assembler = CaptionAssembler()
+        pieces = [segment('誰から', 0, 1)]
+        self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja',
+                                          requires_confirmation=True), [])
+        updates = assembler.observe(pieces, 0, 6 * SAMPLE_RATE, 'ja',
+                                    requires_confirmation=True)
+        self.assertEqual(updates[0].text, '誰から')
+        self.assertTrue(updates[0].final)
+        self.assertEqual(assembler.discarded_unconfirmed, 0)
+
+    def test_same_sparse_window_is_not_confirmation(self):
+        assembler = CaptionAssembler()
+        pieces = [segment('誰から', 0, 1)]
+        for _ in range(2):
+            self.assertEqual(assembler.observe(pieces, 0, 4 * SAMPLE_RATE, 'ja',
+                                              requires_confirmation=True), [])
+        self.assertEqual(assembler.advance(6), [])
+
     def observe(self, assembler, text, end, *, language='ja', speech_end=None):
         return assembler.observe([segment(text, 0, end if speech_end is None else speech_end)],
                                  0, int(end * SAMPLE_RATE), language)
@@ -137,6 +188,93 @@ class CaptionAssemblerTests(unittest.TestCase):
                                      0, 6 * SAMPLE_RATE, 'ja')
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0].text, '前半の話まだ続く話です')
+
+    def test_confirmed_pause_splits_without_losing_continuation(self):
+        a = CaptionAssembler()
+        first = segment('今日は晴れです。', 0, 1)
+        self.assertEqual(a.observe([first, segment('次の話', 2, 3.9)], 0, 4*SAMPLE_RATE, 'ja'), [])
+        second = segment('次の話をします', 2.1, 5.9)
+        updates = a.observe([first, second], 0, 6*SAMPLE_RATE, 'ja')
+        self.assertEqual([(u.text, u.reason) for u in updates], [(first.text, 'speech_gap')])
+        self.assertEqual(a.confirmed_gaps, 1)
+        tail = a.observe([first, second], 0, 8*SAMPLE_RATE, 'ja')
+        self.assertEqual([u.text for u in tail], [second.text])
+        self.assertNotEqual(tail[0].caption_id, updates[0].caption_id)
+
+    def test_unstable_gap_or_corrected_negation_does_not_split(self):
+        for text, start in [('参加できます', 2.6), ('参加できません', 2)]:
+            a = CaptionAssembler()
+            a.observe([segment('参加できます', 0, 1), segment('明日', 2, 4)], 0, 4*SAMPLE_RATE, 'ja')
+            updates = a.observe([segment(text, 0, 1), segment('明日です', start, 6)],
+                                0, 6*SAMPLE_RATE, 'ja')
+            self.assertEqual([u.text for u in updates], [text + '明日です'])
+            self.assertFalse(updates[0].final)
+
+    def test_conflicting_sparse_guesses_do_not_confirm_each_other(self):
+        a = CaptionAssembler()
+        for end, text in [(4, 'ご視聴ありがとうございました'), (6, 'お疲れ様でした')]:
+            self.assertEqual(a.observe([segment(text, 0, 1)], 0, end*SAMPLE_RATE, 'ja',
+                                       requires_confirmation=True), [])
+        self.assertEqual(a.advance(8), [])
+        self.assertEqual(a.sparse_conflicts, 1)
+
+    def test_sparse_confirmation_ignores_spacing_and_trailing_punctuation(self):
+        a = CaptionAssembler()
+        a.observe([segment('誰 から', 0, 1)], 0, 4*SAMPLE_RATE, 'ja', requires_confirmation=True)
+        updates = a.observe([segment('誰から？', 0.1, 1.1)], 0, 6*SAMPLE_RATE, 'ja',
+                            requires_confirmation=True)
+        self.assertEqual([u.text for u in updates], ['誰から？'])
+
+    def test_timed_cjk_clause_replay_keeps_new_words_and_suppresses_second_replay(self):
+        a = CaptionAssembler(stability_passes=1)
+        a.observe([segment('まずは説明します', 0, 3)], 0, 4*SAMPLE_RATE, 'ja')
+        words = (SpeechWord('説明します、', 0, 1, .9), SpeechWord('次はこちら', 1, 2, .9))
+        replay = segment('説明します、次はこちら', 0, 2, words)
+        updates = a.observe([replay], 2*SAMPLE_RATE, 6*SAMPLE_RATE, 'ja')
+        self.assertEqual([u.text for u in updates], ['次はこちら'])
+        self.assertEqual(a.trimmed_replays, 1)
+        self.assertEqual(a.observe([replay], 2*SAMPLE_RATE, 7*SAMPLE_RATE, 'ja'), [])
+
+    def test_cjk_replay_without_boundary_evidence_stays_whole(self):
+        for start, boundary, punctuation in [(3, 4, '、'), (2, 2.5, '、'), (2, 3, '')]:
+            a = CaptionAssembler(stability_passes=1)
+            a.observe([segment('まずは説明します', 0, 3)], 0, 4*SAMPLE_RATE, 'ja')
+            words = (SpeechWord('説明します', start, boundary, .9),
+                     SpeechWord('次はこちら', boundary, 5, .9))
+            text = '説明します' + punctuation + '次はこちら'
+            updates = a.observe([segment(text, start, 5, words)], 0, 6*SAMPLE_RATE, 'ja')
+            self.assertEqual([u.text for u in updates], [text])
+
+    def test_sparse_conflict_cannot_replace_visible_draft(self):
+        a = CaptionAssembler()
+        self.observe(a, '一緒に行きます', 2)
+        draft = self.observe(a, '一緒に行きます', 4)[0]
+        updates = a.observe([segment('お疲れ様でした', 0, 3)], 0, 6*SAMPLE_RATE, 'ja',
+                            requires_confirmation=True)
+        self.assertEqual([(u.caption_id, u.text, u.final) for u in updates],
+                         [(draft.caption_id, draft.text, True)])
+
+    def test_sealed_history_does_not_cross_languages(self):
+        a = CaptionAssembler(stability_passes=1)
+        for lang in ('ja', 'zh'):
+            updates = a.observe([segment('東京', 0, 1)], 0, 4*SAMPLE_RATE, lang)
+            self.assertEqual(updates[0].language, lang)
+
+    def test_unpunctuated_replay_needs_exact_words_and_tight_boundary(self):
+        for boundary, expected in [(2.02, '次に行こう'), (2.4, '先に説明します次に行こう')]:
+            a = CaptionAssembler(stability_passes=1)
+            a.observe([segment('それでは先に説明します', 0, 2)], 0, 4*SAMPLE_RATE, 'ja')
+            words = (SpeechWord('先に', 1, 1.3, .9), SpeechWord('説明', 1.3, 1.6, .9),
+                     SpeechWord('します', 1.6, boundary, .9), SpeechWord('次に行こう', boundary, 3, .9))
+            incoming = segment('先に説明します次に行こう', 1, 3, words)
+            self.assertEqual(a.observe([incoming], 0, 5*SAMPLE_RATE, 'ja')[0].text, expected)
+
+    def test_complete_replayed_suffix_removed_only_on_same_audio(self):
+        a = CaptionAssembler(stability_passes=1)
+        a.observe([segment('それでは説明します', 0, 2)], 0, 4*SAMPLE_RATE, 'ja')
+        suffix = segment('説明します', 1, 2.02, (SpeechWord('説明します', 1, 2.02, .9),))
+        self.assertEqual(a.observe([suffix], 0, 5*SAMPLE_RATE, 'ja'), [])
+        self.assertEqual(a.observe([suffix], 3*SAMPLE_RATE, 7*SAMPLE_RATE, 'ja')[0].text, suffix.text)
 
 
 if __name__ == '__main__':

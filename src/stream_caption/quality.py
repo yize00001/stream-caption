@@ -5,6 +5,8 @@ import re
 from collections import deque
 from dataclasses import asdict, dataclass
 
+import numpy as np
+
 from stream_caption.audio import SAMPLE_RATE
 
 
@@ -37,17 +39,68 @@ class SpeechSegment:
     compression_ratio: float
     words: tuple[SpeechWord, ...] = ()
 
-    def rejection_reason(self, settings):
+    def audio_amplitude(self, audio):
+        """Measure the original segment span, with 150 ms for alignment drift.
+
+        Window-wide volume can hide a silent hallucination after real speech.
+        This is an energy check, not a speech/music classifier.
+        """
+        if not math.isfinite(self.start) or not math.isfinite(self.end):
+            return None
+        start = max(0, math.floor((self.start - 0.15) * SAMPLE_RATE))
+        end = min(len(audio), math.ceil((self.end + 0.15) * SAMPLE_RATE))
+        if self.end <= self.start or self.end <= 0 or self.start >= len(audio) / SAMPLE_RATE:
+            return None
+        samples = audio[start:end]
+        return float(np.abs(samples).mean()) if samples.size else None
+
+    def _compressed_cjk_word(self):
+        # Japanese alignment tokens can contain an entire phrase. Ignore ordinary
+        # subwords and require another timing or confidence signal.
+        for previous, word in zip(self.words, self.words[1:]):
+            if not (self.start <= previous.start < previous.end <= word.start <= word.end
+                    and word.end <= self.end + 0.02):
+                continue
+            characters = len(re.findall(r'[\u3040-\u30ff\u3400-\u9fff]', word.word))
+            if characters < 8:
+                continue
+            duration = word.end - word.start
+            if previous.end - previous.start >= 0.75 and duration <= 0.15:
+                return True
+            # A weak onset plus a whole clause squeezed into a short final
+            # token is suspicious only together with the caller's no-speech gate.
+            if (len(self.words) >= 3 and word is self.words[-1]
+                    and 0 <= self.words[0].probability < 0.1
+                    and duration * 18 < characters):
+                return True
+        return False
+
+    def rejection_reason(self, settings, *, amplitude=None, silence_threshold=0.0,
+                         speech_ratio=None):
         values = (self.start, self.end, self.avg_logprob,
                   self.no_speech_prob, self.compression_ratio)
         if not all(math.isfinite(value) for value in values) or self.end <= self.start:
             return "invalid_segment"
         if not settings.quality_filter:
             return ""
+        if amplitude is not None:
+            if not math.isfinite(amplitude):
+                return "invalid_audio"
+            if amplitude < silence_threshold:
+                return "segment_below_volume"
         # Joint evidence, rather than a phrase blacklist or a confidence guarantee.
         low_probability = self.avg_logprob < settings.min_avg_logprob
         if low_probability and self.no_speech_prob > settings.max_no_speech_prob:
             return "low_probability_and_no_speech"
+        # High no-speech scores can coexist with fluent, confident hallucinations.
+        # VAD coverage is window-level evidence, not a per-segment confidence.
+        if (speech_ratio is not None and math.isfinite(speech_ratio)
+                and speech_ratio < settings.min_speech_ratio
+                and self.no_speech_prob > settings.max_no_speech_prob):
+            return "sparse_audio_and_no_speech"
+        if (self.no_speech_prob > settings.max_no_speech_prob
+                and self._compressed_cjk_word()):
+            return "compressed_word_and_no_speech"
         if low_probability and self.compression_ratio > settings.max_compression_ratio:
             return "low_probability_and_repetition"
         return ""
@@ -112,6 +165,10 @@ class TranslationContext:
         self._last_time = None
 
     def get(self, language, now):
+        # Priority dispatch can serve a newer final before an older draft.
+        # Never leak later dialogue backwards or evict it on a stale request.
+        if self._last_time is not None and now < self._last_time:
+            return "", ""
         if (language != self._language or self._last_time is None
                 or now - self._last_time > self._settings.context_max_age_seconds):
             self.clear()
@@ -121,6 +178,8 @@ class TranslationContext:
         return tuple("\n".join(item[index] for item in self._items) for index in (0, 1))
 
     def add(self, source, target, language, now):
+        if self._last_time is not None and now < self._last_time:
+            return
         self.get(language, now)
         limit = self._settings.context_max_characters
         # Keep complete pairs. A single oversized pair is not useful bounded context.

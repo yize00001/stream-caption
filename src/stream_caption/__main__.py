@@ -14,7 +14,8 @@ import os
 import queue
 import threading
 import time
-from collections import deque
+import uuid
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -49,13 +50,17 @@ from faster_whisper import WhisperModel
 from PIL import Image, ImageDraw
 import pystray
 
+from stream_caption.language import needs_confirmation, route_caption, suspect_tail
+from stream_caption.retention import prune_logs
 from stream_caption.settings import SettingsError, load_settings
-from stream_caption.audio import PauseState, drain_audio, recording
-from stream_caption.overlay import SubtitleOverlay
+from stream_caption.audio import SAMPLE_RATE, PauseState, drain_audio, recording
+from stream_caption.latency import DecodeTemperatures, GpuSampler
+from stream_caption.overlay import PENDING_TEXT, SubtitleOverlay
 from stream_caption.quality import (
     SpeechSegment, SpeechWord, Transcription, SegmentHistory, TranslationContext, sanitize_diagnostic,
 )
 from stream_caption.captions import CaptionAssembler, CaptionUpdate
+from stream_caption.translation_tasks import TranslationJob, TranslationQueue, translation_runner
 
 def _is_model_cached(model_name: str) -> bool:
     safe = model_name.replace("/", "--")
@@ -107,7 +112,7 @@ def _load_model(model_name: str = "large-v3", tray_ref: list | None = None) -> W
             model = WhisperModel(model_name, device=device, compute_type=compute)
             elapsed = time.time() - start
             print(f"")
-            print(f"  ✓ Model ready ({device.upper()}, {elapsed:.1f}s)")
+            print(f"  ✓ Model loaded ({device.upper()}, {elapsed:.1f}s)")
             print(f"")
             if tray_ref and tray_ref[0]:
                 tray_ref[0].title = "stream-caption"
@@ -123,6 +128,27 @@ def _load_model(model_name: str = "large-v3", tray_ref: list | None = None) -> W
             print("")
 
 
+def _warm_up_model(model, beam_size):
+    """Exercise lazy inference before opening capture; ignore synthetic output.
+
+    VAD must be disabled: otherwise silence bypasses the decoder and CUDA's
+    first-inference cost is still paid by the first real utterance.
+    """
+    start = time.perf_counter()
+    segments, _ = model.transcribe(
+        np.zeros(SAMPLE_RATE * 4, dtype=np.float32), language='ja',
+        beam_size=beam_size, vad_filter=False, word_timestamps=True,
+        condition_on_previous_text=False, temperature=0.0, max_new_tokens=8,
+    )
+    for _ in segments:
+        pass  # faster-whisper executes inference while consuming this generator.
+    return (time.perf_counter() - start) * 1000
+
+
+def _effective_beam_size(configured, catch_up):
+    return min(configured, 2) if catch_up else configured
+
+
 def _transcribe(
     model: WhisperModel,
     audio: np.ndarray,
@@ -132,21 +158,33 @@ def _transcribe(
     beam_size: int = 5,
     use_previous_text: bool = False,
     word_timestamps: bool = False,
+    hallucination_silence_seconds: float = 1.0,
+    catch_up: bool = False,
+    temperatures: DecodeTemperatures | None = None,
 ) -> Transcription:
     """Retain segment timestamps and quality signals for filtering and diagnosis."""
     whisper_lang = None if source_lang == "auto" else source_lang.lower().split("-")[0]
     # Hotwords are hints, not a guarantee against hallucinations.
     hotwords = " ".join(vocab) if vocab else None
     prompt = (prev_text or None) if use_previous_text else None
+    decode_options = {}
+    if temperatures is not None:
+        decode_options['temperature'] = temperatures
+    elif catch_up:
+        decode_options['temperature'] = 0.0
     segments, info = model.transcribe(
         audio,
         language=whisper_lang,
-        beam_size=beam_size,
+        beam_size=_effective_beam_size(beam_size, catch_up),
+        **decode_options,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         initial_prompt=prompt,
         condition_on_previous_text=use_previous_text,
         word_timestamps=word_timestamps,
+        hallucination_silence_threshold=(hallucination_silence_seconds
+                                        if word_timestamps and hallucination_silence_seconds > 0
+                                        else None),
         hotwords=hotwords,
         no_repeat_ngram_size=3,
         compression_ratio_threshold=1.8,
@@ -162,8 +200,13 @@ def _transcribe(
     )
 
 
+_diagnostic_lock = threading.Lock()
+
+
 def _diagnose(file, **record):
-    if file is not None:
+    if file is None:
+        return
+    with _diagnostic_lock:
         file.write(json.dumps(sanitize_diagnostic({"time": datetime.now().isoformat(), **record}),
                               ensure_ascii=False, allow_nan=False) + "\n")
         file.flush()
@@ -198,13 +241,15 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
     if settings.log.enabled or settings.log.diagnostics_enabled:
         log_dir = Path(__file__).parent.parent.parent / "logs"
         log_dir.mkdir(exist_ok=True)
+        prune_logs(log_dir, settings.log.retention_days, settings.log.archive_mib)
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         if settings.log.enabled:
             log_path = log_dir / f"{stamp}.log"
         if settings.log.diagnostics_enabled:
             diagnostics_path = log_dir / f"{stamp}.diagnostics.jsonl"
 
-    audio_q = queue.Queue(maxsize=max_chunks * 2)
+    # One extra window of headroom for transient decoding spikes. No prefill.
+    audio_q = queue.Queue(maxsize=max_chunks * 3)
 
     # Open capture only once the model is ready, so startup cannot queue old audio.
     model_name = settings.stt.model
@@ -214,11 +259,20 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
     model = _load_model(model_name=model_name, tray_ref=tray_ref)
     if stop_evt.is_set():
         return
+    print("[INFO] Warming up recognizer before audio capture...")
+    warmup_ms = _warm_up_model(model, settings.stt.beam_size)
+    if stop_evt.is_set():
+        return
+    print(f"[INFO] Recognizer ready (warm-up {warmup_ms:.0f}ms)")
 
     with contextlib.ExitStack() as resources:
         log_file = resources.enter_context(open(log_path, "w", encoding="utf-8")) if log_path else None
         diagnostics_file = (resources.enter_context(open(diagnostics_path, "w", encoding="utf-8"))
                             if diagnostics_path else None)
+        gpu = None
+        if diagnostics_file is not None and getattr(getattr(model, 'model', None), 'device', None) == 'cuda':
+            gpu = GpuSampler()
+            resources.callback(gpu.close)
         mic = resources.enter_context(sc.get_microphone(speaker.id, include_loopback=True).recorder(
             samplerate=sample_rate))
         with recording(mic, audio_q, pause_evt, audio_cfg.step_seconds) as rec_thread:
@@ -245,58 +299,99 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 stability_passes=settings.stt.caption_stability_passes,
                 min_text_length=audio_cfg.min_text_length,
             )
-            caption_cache = {}
+            first_caption_shown = False
+            waiting_counts = Counter()
+            last_caption_end = 0
+            totals = Counter()
+
+            def valid(job):
+                return not stop_evt.is_set() and pause_evt.accepts(job.generation)
+
+            def options(job):
+                language = job.update.language
+                source, target = job.context.get(language, job.captured_at)
+                return dict(source_lang=language, target_lang=tgt,
+                            context_source=source, context_target=target,
+                            model_type=settings.translation.model_type,
+                            glossary_id=settings.translation.glossary_id,
+                            topic_context=settings.translation.topic_context)
+
+            def deliver(job, translation, started, reused):
+                update = job.update
+                now = time.monotonic()
+                queue_ms = max(0, (started or now) - job.submitted) * 1000
+                tl_ms = (now - started) * 1000 if started else 0
+                if update.final:
+                    totals['final'] += 1
+                    if translation.text:
+                        job.context.add(update.text, translation.text, update.language, job.captured_at)
+                    else:
+                        totals['missing'] += 1
+                totals[translation.status] += 1
+                _diagnose(diagnostics_file, event="translation", status=translation.status,
+                          source_text=update.text, translated_text=translation.text,
+                          source_lang=update.language, target_lang=tgt,
+                          window_start_sample=job.window_start, window_end_sample=job.window_end,
+                          caption_id=update.caption_id, revision=update.revision,
+                          final=update.final, caption_reason=update.reason, cache_reused=reused,
+                          backend=translation.backend, errors=translation.errors,
+                          stt_ms=job.stt_ms, translation_ms=tl_ms, queue_ms=queue_ms,
+                          latest_chunk_age_ms=(now - job.captured_at) * 1000, totals=dict(totals))
+                if not valid(job):
+                    return
+                target = translation.text or "[翻譯暫時不可用]"
+                overlay.upsert(update.caption_id, update.text, target, final=update.final)
+                line = (f"[TL {tl_ms:.0f}ms queue={queue_ms:.0f}ms][{translation.backend}]"
+                        f"[{translation.status}][caption {update.caption_id}] {target}")
+                print(line)
+                if log_file:
+                    log_file.write(f"{job.source_line}\n{line}\n\n")
+                    log_file.flush()
+                if update.final and (not translation.text or totals['final'] % 20 == 0):
+                    print(f"[TL stats] final={totals['final']} missing={totals['missing']}")
+
+            translations = TranslationQueue(translation_runner, translate_detailed, options,
+                                            deliver, valid, settings.translation.timeout_seconds)
+            resources.callback(overlay.cancel_pending)
+            resources.callback(translations.close)
+
+            def report_waiting(reason, amplitude):
+                waiting_counts[reason] += 1
+                count = sum(waiting_counts.values())
+                if first_caption_shown and chunk.end_sample - last_caption_end < sample_rate * 10:
+                    return
+                if count == 1 or count % 5 == 0:
+                    counts = ', '.join(f"{key}={value}" for key, value in waiting_counts.items())
+                    label = 'No new caption' if first_caption_shown else 'Waiting for first caption'
+                    print(f"[LISTEN] {label}: captured={chunk.end_sample / sample_rate:.0f}s "
+                          f"volume={amplitude:.4f} threshold={audio_cfg.silence_threshold:.4f} "
+                          f"last={reason} ({counts})")
+
+            def report_unconfirmed_discard(previous_count):
+                count = assembler.discarded_unconfirmed - previous_count
+                if count:
+                    print(f"[FILTER] unconfirmed_hypothesis count={count}")
+                    _diagnose(diagnostics_file, event="caption_discard",
+                              reason="unconfirmed_hypothesis", count=count)
+
+            preferred = settings.translation.preferred_languages if src == "auto" else []
 
             def publish(updates, chunk, window_start, stt_ms):
-                nonlocal prev_src
+                nonlocal prev_src, first_caption_shown, last_caption_end
                 for update in updates:
+                    update = route_caption(update, preferred)
                     if stop_evt.is_set() or not pause_evt.accepts(generation):
                         return
-                    context_source, context_target = context.get(update.language, chunk.captured_at)
-                    cached = caption_cache.get(update.caption_id) if update.caption_id else None
-                    reused = cached is not None and cached[0] == update.text
-                    t1 = time.perf_counter()
-                    translation = cached[1] if reused else translate_detailed(
-                        update.text, source_lang=update.language, target_lang=tgt,
-                        context_source=context_source, context_target=context_target,
-                        model_type=settings.translation.model_type,
-                        glossary_id=settings.translation.glossary_id,
-                        topic_context=settings.translation.topic_context,
-                    )
-                    tl_ms = (time.perf_counter() - t1) * 1000
-                    obsolete = stop_evt.is_set() or not pause_evt.accepts(generation)
-                    _diagnose(diagnostics_file, event="translation",
-                              status="obsolete" if obsolete else translation.status,
-                              source_text=update.text, translated_text=translation.text,
-                              source_lang=update.language, target_lang=tgt,
-                              window_start_sample=window_start, window_end_sample=chunk.end_sample,
-                              caption_id=update.caption_id, revision=update.revision,
-                              final=update.final, caption_reason=update.reason, cache_reused=reused,
-                              backend=translation.backend, errors=translation.errors,
-                              stt_ms=stt_ms, translation_ms=tl_ms,
-                              latest_chunk_age_ms=(time.monotonic() - chunk.captured_at) * 1000)
-                    if obsolete:
-                        return
-                    prev_src = update.text
-                    if update.caption_id:
-                        caption_cache[update.caption_id] = (update.text, translation)
-                    if update.final:
-                        if translation.text:
-                            context.add(update.text, translation.text, update.language, chunk.captured_at)
-                        caption_cache.pop(update.caption_id, None)
-                    tgt_text = translation.text or "[翻譯暫時不可用]"
-                    revision_label = (f"[caption {update.caption_id} rev={update.revision} final={update.final}]"
-                                      if update.caption_id else "")
-                    line = (f"[STT {stt_ms:.0f}ms][{update.language}]{revision_label} {update.text}\n"
-                            f"[TL  {tl_ms:.0f}ms][{translation.backend}] {tgt_text}\n")
+                    label = f"[caption {update.caption_id} rev={update.revision} final={update.final}]"
+                    line = f"[STT {stt_ms:.0f}ms][{update.language}]{label} {update.text}"
                     print(line)
-                    if log_file:
-                        log_file.write(line + "\n")
-                        log_file.flush()
-                    if update.caption_id:
-                        overlay.upsert(update.caption_id, update.text, tgt_text, final=update.final)
-                    else:
-                        overlay.push(update.text, tgt_text)
+                    job = TranslationJob(update, chunk.captured_at, window_start, chunk.end_sample,
+                                         stt_ms, line, generation, time.monotonic(), context)
+                    translations.submit(job, lambda u=update: overlay.upsert(
+                        u.caption_id, u.text, PENDING_TEXT, final=u.final))
+                    prev_src = update.text
+                    first_caption_shown = True
+                    last_caption_end = chunk.end_sample
 
             def trim_sealed_audio():
                 retain_from = assembler.retain_from_sample(audio_cfg.step_seconds)
@@ -304,6 +399,8 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     audio_chunks.popleft()
 
             while not stop_evt.is_set():
+                if not translations.worker.is_alive():
+                    raise RuntimeError("Translation dispatcher stopped")
                 if not rec_thread.is_alive():
                     raise RuntimeError("Audio record thread died, triggering watchdog restart")
 
@@ -313,10 +410,10 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     audio_chunks.clear()
                     drain_audio(audio_q)
                     prev_src = ""
-                    context.clear()
+                    translations.reset(context.clear)
+                    overlay.cancel_pending()
                     history.clear()
                     assembler.clear()
-                    caption_cache.clear()
                     last_audio_end = None
                 if paused:
                     stop_evt.wait(0.1)
@@ -327,17 +424,24 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                 except queue.Empty:
                     continue
 
+                if stop_evt.is_set():
+                    break
                 if chunk.generation != generation or not pause_evt.accepts(generation):
                     continue
                 if last_audio_end is not None and chunk.start_sample != last_audio_end:
+                    gap_seconds = (chunk.start_sample - last_audio_end) / sample_rate
+                    print(f"[WARN] Audio gap {gap_seconds:.1f}s; starting fresh audio context")
                     audio_chunks.clear()
-                    context.clear()
+                    kept, discarded = translations.audio_gap()
+                    # Pre-gap finals retain their own context until they complete.
+                    context = TranslationContext(settings.translation)
                     history.clear()
                     assembler.clear()
-                    caption_cache.clear()
                     prev_src = ""
                     _diagnose(diagnostics_file, event="audio_gap",
-                              previous_end=last_audio_end, next_start=chunk.start_sample)
+                              previous_end=last_audio_end, next_start=chunk.start_sample,
+                              retained_finals=kept, cancelled_drafts=discarded,
+                              gap_seconds=gap_seconds)
                 last_audio_end = chunk.end_sample
                 audio_chunks.append(chunk)
                 if stabilize and not assembler.pending:
@@ -353,38 +457,72 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                               amplitude=amplitude, window_start_sample=audio_chunks[0].start_sample,
                               window_end_sample=chunk.end_sample)
                     if stabilize:
+                        discarded_before = assembler.discarded_unconfirmed
                         publish(assembler.advance(chunk.end_sample / sample_rate), chunk,
                                 audio_chunks[0].start_sample, 0)
+                        report_unconfirmed_discard(discarded_before)
                         trim_sealed_audio()
+                    report_waiting("below_volume", amplitude)
                     continue
 
+                queued_chunks = audio_q.qsize()
+                adaptive = settings.stt.adaptive_catch_up
+                catch_up = adaptive and queued_chunks >= 1
+                temperatures = DecodeTemperatures(audio_cfg.step_seconds, catch_up) if adaptive else None
+                capture_age_ms = max(0, (time.monotonic() - chunk.captured_at) * 1000)
                 t0 = time.perf_counter()
                 transcription = _transcribe(
                     model, window,
                     source_lang=src,
                     prev_text=prev_src if settings.stt.use_previous_text else "",
                     vocab=settings.stt.vocab,
-                    beam_size=settings.stt.beam_size,
+                    beam_size=settings.stt.beam_size, catch_up=catch_up, temperatures=temperatures,
                     use_previous_text=settings.stt.use_previous_text,
-                    word_timestamps=stabilize,
+                    word_timestamps=stabilize or (settings.stt.quality_filter
+                                                  and settings.stt.hallucination_silence_seconds > 0),
+                    hallucination_silence_seconds=(settings.stt.hallucination_silence_seconds
+                                                  if settings.stt.quality_filter else 0),
                 )
                 stt_ms = (time.perf_counter() - t0) * 1000
                 window_start = audio_chunks[0].start_sample
+                speech_ratio = transcription.speech_seconds / (len(window) / sample_rate)
+                requires_confirmation = (settings.stt.quality_filter
+                                         and speech_ratio < settings.stt.min_speech_ratio)
                 quality_segments = []
+                rejected_segments = []
                 decisions = []
+                segment_amplitudes = []
                 for segment in transcription.segments:
-                    reason = segment.rejection_reason(settings.stt)
+                    segment_amplitude = segment.audio_amplitude(window)
+                    segment_amplitudes.append(segment_amplitude)
+                    reason = segment.rejection_reason(
+                        settings.stt, amplitude=segment_amplitude,
+                        silence_threshold=audio_cfg.silence_threshold,
+                        speech_ratio=speech_ratio)
+                    if not reason and segment_amplitude is None:
+                        reason = "invalid_audio_span"
+                    if not reason and suspect_tail(preferred, quality_segments, segment):
+                        reason = "uncertain_foreign_tail"
                     decisions.append(reason or "passed_quality")
                     if not reason:
                         quality_segments.append(segment)
+                    else:
+                        rejected_segments.append(segment)
+                        print(f"[FILTER] {reason} logprob={segment.avg_logprob:.4f} "
+                              f"no_speech={segment.no_speech_prob:.4f} "
+                              f"amplitude={segment_amplitude} speech_ratio={speech_ratio:.4f} "
+                              f"text={segment.text!r}")
                 fresh = (quality_segments if stabilize
                          else history.select(quality_segments, window_start))
                 src_text = "".join(segment.text for segment in fresh).strip()
+                effective_src = transcription.language if src == "auto" else src
+                language_check = needs_confirmation(
+                    preferred, effective_src, transcription.language_probability, fresh)
+                sparse_check = requires_confirmation
+                requires_confirmation = sparse_check or language_check
                 status = "accepted"
                 if stop_evt.is_set() or not pause_evt.accepts(generation):
                     status = "obsolete"
-                elif stt_ms > 5000:
-                    status = "slow_stt"
                 elif not quality_segments:
                     status = "no_accepted_speech"
                 elif not fresh:
@@ -393,36 +531,59 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
                     status = "too_short"
                 elif len(src_text) > 200:
                     status = "too_long"
+                if transcription.segments:
+                    scores = ', '.join(
+                        f"{index}:lp={segment.avg_logprob:.4f}/ns={segment.no_speech_prob:.4f}"
+                        f"/vol={volume:.4f}/{decision}"
+                        if volume is not None else f"{index}:{decision}"
+                        for index, (segment, volume, decision) in enumerate(
+                            zip(transcription.segments, segment_amplitudes, decisions)))
+                    print(f"[STT-Q] window={window_start}:{chunk.end_sample} "
+                          f"speech_ratio={speech_ratio:.4f} confirm={requires_confirmation and stabilize} {scores}")
                 _diagnose(diagnostics_file, event="stt", status=status,
                           window_start_sample=window_start, window_end_sample=chunk.end_sample,
-                          stt_ms=stt_ms, decisions=decisions, selected_text=src_text,
+                          stt_ms=stt_ms, slow_stt=stt_ms > 5000,
+                          queued_chunks=queued_chunks, queue_capacity=audio_q.maxsize,
+                          capture_age_ms=capture_age_ms, catch_up=catch_up,
+                          decode_groups=temperatures.groups if temperatures else None,
+                          decode_retries=temperatures.retries if temperatures else None,
+                          retry_deadline_hits=temperatures.skipped if temperatures else None,
+                          gpu=gpu.snapshot() if gpu else None,
+                          effective_beam_size=_effective_beam_size(settings.stt.beam_size, catch_up),
+                          decisions=decisions, selected_text=src_text,
                           amplitude=amplitude,
-                          speech_ratio=transcription.speech_seconds / (len(window) / sample_rate),
+                          segment_amplitudes=segment_amplitudes,
+                          speech_ratio=speech_ratio,
+                          requires_confirmation=requires_confirmation and stabilize,
+                          preferred_languages=preferred,
+                          sparse_confirmation=sparse_check and stabilize,
+                          language_confirmation=language_check and stabilize,
                           **transcription.diagnostics())
-                if status == "slow_stt":
-                    audio_chunks.clear()
-                    drain_audio(audio_q)
-                    context.clear()
-                    history.clear()
-                    assembler.clear()
-                    caption_cache.clear()
-                    prev_src = ""
-                    last_audio_end = None
-                    print(f"[WARN] STT took {stt_ms:.0f}ms, flushed stale audio buffer")
+                report_waiting(status, amplitude)
+                if stt_ms > 5000 and status != "obsolete":
+                    # The capture queue is bounded and already drops its oldest chunk
+                    # on overflow. Reset only on actual discontinuities, not latency.
+                    print(f"[WARN] STT took {stt_ms:.0f}ms; processing buffered audio")
                 if status not in ("accepted", "no_accepted_speech"):
                     continue
                 if stabilize:
-                    effective_src = transcription.language if src == "auto" else src
+                    if rejected_segments and assembler.reject_unpublished(rejected_segments, window_start):
+                        print("[FILTER] rejected_pending_hypothesis")
+                        _diagnose(diagnostics_file, event="caption_discard",
+                                  reason="rejected_pending_hypothesis", count=1)
+                    discarded_before = assembler.discarded_unconfirmed
                     updates = assembler.observe(quality_segments, window_start,
-                                                chunk.end_sample, effective_src)
+                                                chunk.end_sample, effective_src,
+                                                requires_confirmation=requires_confirmation)
+                    report_unconfirmed_discard(discarded_before)
                     _diagnose(diagnostics_file, event="caption_assembly",
                               pending=assembler.pending, update_count=len(updates),
+                              counters=assembler.counters(),
                               window_start_sample=window_start, window_end_sample=chunk.end_sample)
                     publish(updates, chunk, window_start, stt_ms)
                     trim_sealed_audio()
                 elif status == "accepted":
-                    effective_src = transcription.language if src == "auto" else src
-                    publish([CaptionUpdate(None, src_text, effective_src, True, 1, "legacy")],
+                    publish([CaptionUpdate(uuid.uuid4().hex, src_text, effective_src, True, 1, "legacy")],
                             chunk, window_start, stt_ms)
                     if not stop_evt.is_set() and pause_evt.accepts(generation):
                         history.commit(fresh, window_start)
