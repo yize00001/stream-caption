@@ -269,3 +269,8 @@ model = "medium"   # change from large-v3 if your PC is slow or has limited VRAM
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — Speech recognition
 - [DeepL](https://www.deepl.com) — Neural machine translation
 - [Ollama](https://ollama.com) — Local LLM runtime
+
+
+## Caption privacy
+
+Logs and diagnostics contain source text and translations. Both default to off. DeepL receives recognized text and configured context. Keep .env and logs private. Under [log], retention_days = 7 and archive_mib = 256 opt into permanent cleanup at logging startup. Each defaults to 0 (disabled). Expired sessions and then the oldest sessions over budget are removed. Sessions updated within 24 hours are protected even above budget.

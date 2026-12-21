@@ -58,6 +58,10 @@ topic_context = ""      # Optional topic background, ideally in the source langu
 # Recognition hints belong in [stt] vocab, e.g. ["ちゃんぽん", "飲酒部", "ぶいすぽっ！"]
 
 [log]
+# Optional deletion of old sessions at logging startup. Zero disables each rule.
+# Protect the last 24 hours. Example limits are 7 days and 256 MiB.
+retention_days = 0
+archive_mib = 0
 enabled = false  # Set to true to save transcription logs to logs/
 diagnostics_enabled = false # Opt-in JSONL: source/translation, scores, decisions, backend, timings
 

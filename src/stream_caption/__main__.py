@@ -51,6 +51,7 @@ from PIL import Image, ImageDraw
 import pystray
 
 from stream_caption.language import needs_confirmation, route_caption, suspect_tail
+from stream_caption.retention import prune_logs
 from stream_caption.settings import SettingsError, load_settings
 from stream_caption.audio import SAMPLE_RATE, PauseState, drain_audio, recording
 from stream_caption.latency import DecodeTemperatures, GpuSampler
@@ -240,6 +241,7 @@ def _pipeline(settings, overlay, stop_evt: threading.Event, pause_evt: PauseStat
     if settings.log.enabled or settings.log.diagnostics_enabled:
         log_dir = Path(__file__).parent.parent.parent / "logs"
         log_dir.mkdir(exist_ok=True)
+        prune_logs(log_dir, settings.log.retention_days, settings.log.archive_mib)
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         if settings.log.enabled:
             log_path = log_dir / f"{stamp}.log"

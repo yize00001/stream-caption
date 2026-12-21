@@ -12,6 +12,11 @@ class SettingsTests(unittest.TestCase):
             path.write_text(text, encoding="utf-8")
             return load_settings(path)
 
+    def test_retention_limits_are_nonnegative(self):
+        for key in ('retention_days', 'archive_mib'):
+            with self.assertRaisesRegex(SettingsError, key):
+                self.load_text(f'[log]\n{key} = -1')
+
     def test_missing_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(load_settings(Path(directory) / "missing.toml"), Settings())

@@ -287,3 +287,8 @@ model = "medium"   # 低階電腦或 VRAM 不足時，從 large-v3 改成 medium
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — 語音辨識
 - [DeepL](https://www.deepl.com) — 神經機器翻譯
 - [Ollama](https://ollama.com) — 本地 LLM 執行環境
+
+
+## 字幕紀錄與隱私
+
+一般紀錄及診斷檔含原文與譯文，預設關閉。DeepL 會收到辨識文字和設定的上下文。請勿分享 .env 或原始紀錄。啟用紀錄時可在 [log] 設定 retention_days = 7 與 archive_mib = 256。兩項預設均為 0，各自停用。啟動紀錄時會永久刪除過期場次，超過容量時從最舊場次開始刪除。24 小時內有更新的場次保留，因此可能暫時超過上限。

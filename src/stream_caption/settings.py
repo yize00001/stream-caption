@@ -52,6 +52,8 @@ class STTSettings:
 
 @dataclass
 class LogSettings:
+    retention_days: int = 0
+    archive_mib: int = 0
     enabled: bool = False  # set to true to enable log files in logs/
     diagnostics_enabled: bool = False  # opt-in JSONL containing source and translated text
 
@@ -116,6 +118,9 @@ def validate_settings(s: Settings) -> None:
         for name in names:
             if getattr(getattr(s, section), name) <= 0:
                 raise SettingsError(f"{section}.{name}: must be greater than zero")
+    for name in ("retention_days", "archive_mib"):
+        if getattr(s.log, name) < 0:
+            raise SettingsError(f"log.{name} must be non-negative")
     if s.audio.window_seconds % s.audio.step_seconds != 0:
         raise SettingsError("audio.window_seconds: must be an integer multiple of audio.step_seconds")
     for key, value in (("audio.silence_threshold", s.audio.silence_threshold),
